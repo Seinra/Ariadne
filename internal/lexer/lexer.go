@@ -68,6 +68,10 @@ const (
 	Pipe
 	Or
 	Define
+	// Reserved is the single Kind for the T4 hostile surface
+	// (func import package go defer chan load def lambda spawn race
+	// cancel await yield class global nonlocal async). `in` stays Ident.
+	Reserved
 )
 
 // String names the kind for diagnostics and tests.
@@ -149,6 +153,8 @@ func (k Kind) String() string {
 		return "||"
 	case Define:
 		return ":="
+	case Reserved:
+		return "reserved"
 	default:
 		return "unknown"
 	}
@@ -203,6 +209,26 @@ var keywords = map[string]Kind{
 	"true":  True,
 	"false": False,
 	"nil":   Nil,
+	// T4 hostile surface: one Reserved Kind for every word. `in`
+	// stays an ordinary Ident (contextual match only in for headers).
+	"func":     Reserved,
+	"import":   Reserved,
+	"package":  Reserved,
+	"go":       Reserved,
+	"defer":    Reserved,
+	"chan":     Reserved,
+	"load":     Reserved,
+	"def":      Reserved,
+	"lambda":   Reserved,
+	"spawn":    Reserved,
+	"race":     Reserved,
+	"cancel":   Reserved,
+	"await":    Reserved,
+	"yield":    Reserved,
+	"class":    Reserved,
+	"global":   Reserved,
+	"nonlocal": Reserved,
+	"async":    Reserved,
 }
 
 // Lexer scans src incrementally.

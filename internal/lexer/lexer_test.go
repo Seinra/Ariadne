@@ -686,3 +686,53 @@ func TestScanStringInvalidEscapes(t *testing.T) {
 		})
 	}
 }
+
+func TestScanReservedHostileSurface(t *testing.T) {
+	// T4: hostile surface is ONE Reserved Kind, never Ident.
+	words := []string{"func", "import", "package", "go", "defer", "chan", "load", "def", "lambda", "spawn", "race", "cancel", "await", "yield", "class", "global", "nonlocal", "async"}
+	for _, w := range words {
+		t.Run(w, func(t *testing.T) {
+			toks := scanKinds(t, w)
+			if len(toks) != 2 {
+				t.Fatalf("Scan(%q) = %v, want 1 reserved + EOF", w, toks)
+			}
+			if toks[0].Kind != lexer.Reserved {
+				t.Fatalf("Scan(%q) Kind = %v, want Reserved", w, toks[0].Kind)
+			}
+			if toks[0].Lit != w {
+				t.Fatalf("Scan(%q) Lit = %q, want %q", w, toks[0].Lit, w)
+			}
+			if toks[0].Span.Start != 0 || toks[0].Span.End != len(w) {
+				t.Fatalf("Scan(%q) span = %+v, want {0 %d}", w, toks[0].Span, len(w))
+			}
+			if toks[1].Kind != lexer.EOF {
+				t.Fatalf("trailing token = %v, want EOF", toks[1].Kind)
+			}
+		})
+	}
+}
+
+func TestKindStringReserved(t *testing.T) {
+	// T4: Reserved Kind has a diagnostic name (never "unknown"/"").
+	if lexer.Reserved.String() == "" || lexer.Reserved.String() == "unknown" {
+		t.Fatalf("Reserved.String() = %q, want diagnostic name", lexer.Reserved.String())
+	}
+	if lexer.Reserved.String() != "reserved" {
+		t.Fatalf("Reserved.String() = %q, want %q", lexer.Reserved.String(), "reserved")
+	}
+}
+
+func TestInStaysIdent(t *testing.T) {
+	// T4: `in` is a contextual match, never Reserved.
+	toks := scanKinds(t, "in")
+	if toks[0].Kind != lexer.Ident {
+		t.Fatalf("Scan(in) Kind = %v, want Ident", toks[0].Kind)
+	}
+	if toks[0].Lit != "in" {
+		t.Fatalf("Scan(in) Lit = %q, want in", toks[0].Lit)
+	}
+	toks = scanKinds(t, "inside")
+	if toks[0].Kind != lexer.Ident || toks[0].Lit != "inside" {
+		t.Fatalf("Scan(inside) = %+v, want Ident inside", toks[0])
+	}
+}
