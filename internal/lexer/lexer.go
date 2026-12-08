@@ -1,8 +1,8 @@
 // Package lexer scans the Ariadne Go-minimal surface (S2) so the
 // parser and checker can reject totally in pre-flight (S3).
 //
-// Surface pinned by T1: keywords if/else/for, identifiers,
-// decimal int literals, double-quoted string literals with the
+// Surface pinned by T1+T2: keywords if/else/for/true/false/nil,
+// identifiers, decimal-only int literals, double-quoted string literals with the
 // escapes \\ \" \n \t \r, delimiters and operators
 // ( ) { } [ ] , ; : . = == ! != + - * / % < <= > >= & && | || :=,
 // line comments //... and block comments /* ... */ (skipped, spans
@@ -32,10 +32,13 @@ const (
 	Int
 	// String is a double-quoted literal including quotes.
 	String
-	// If, Else, For are the only T1 keywords.
+	// If, Else, For, True, False, Nil are the reserved keywords.
 	If
 	Else
 	For
+	True
+	False
+	Nil
 	// Delimiters and operators.
 	LParen
 	RParen
@@ -84,6 +87,12 @@ func (k Kind) String() string {
 		return "else"
 	case For:
 		return "for"
+	case True:
+		return "true"
+	case False:
+		return "false"
+	case Nil:
+		return "nil"
 	case LParen:
 		return "("
 	case RParen:
@@ -188,9 +197,12 @@ func (e *Error) Error() string {
 }
 
 var keywords = map[string]Kind{
-	"if":   If,
-	"else": Else,
-	"for":  For,
+	"if":    If,
+	"else":  Else,
+	"for":   For,
+	"true":  True,
+	"false": False,
+	"nil":   Nil,
 }
 
 // Lexer scans src incrementally.
@@ -379,6 +391,19 @@ func (l *Lexer) Next() (Token, error) {
 		for l.off < len(l.src) && isDigit(l.src[l.off]) {
 			l.off++
 			l.col++
+		}
+		// T2: decimal-only ints. Hex (0x/0X) and float (. e E) attempts
+		// fail here with a positioned *Error instead of splitting into
+		// adjacent tokens. Rune literals ('a') already fail via the
+		// unexpected-byte branch below.
+		if l.src[start] == '0' && l.off < len(l.src) && (l.src[l.off] == 'x' || l.src[l.off] == 'X') {
+			return Token{}, l.failf(start, startPos, "hex integer literals not supported")
+		}
+		if l.off < len(l.src) && l.src[l.off] == '.' {
+			return Token{}, l.failf(start, startPos, "float literals not supported")
+		}
+		if l.off < len(l.src) && (l.src[l.off] == 'e' || l.src[l.off] == 'E') {
+			return Token{}, l.failf(start, startPos, "float literals not supported")
 		}
 		return Token{Kind: Int, Lit: l.src[start:l.off], Span: Span{Start: start, End: l.off}}, nil
 	}
