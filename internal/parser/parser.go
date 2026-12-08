@@ -116,10 +116,12 @@ func (l *StringLit) stmtNode()            {}
 func (l *StringLit) exprNode()            {}
 func (l *StringLit) NodeSpan() lexer.Span { return l.Span }
 
-// BoolLit is a true/false atom.
+// BoolLit is a true/false atom. Val is decoded (unlike IntLit/StringLit
+// Value, which keep raw source text) — checkers match on Val directly,
+// no unquoting or conversion required.
 type BoolLit struct {
-	Value bool
-	Span  lexer.Span
+	Val  bool
+	Span lexer.Span
 }
 
 func (l *BoolLit) stmtNode()            {}
@@ -172,7 +174,11 @@ func (e *Error) Error() string {
 		e.Msg, e.Pos.Line, e.Pos.Column, e.Pos.Offset)
 }
 
-// binaryPrec ranks the T3 binary operators, lowest first.
+// binaryPrec ranks the T3 binary operators, lowest number binds loosest.
+// parseBinary recurses with prec+1, which keeps same-rank operators
+// left-associative; unary -/! bind tighter than every entry here.
+// Rank meanings: 1 disjunction, 2 conjunction, 3 equality,
+// 4 comparison, 5 additive, 6 multiplicative.
 var binaryPrec = map[lexer.Kind]int{
 	lexer.Or:      1,
 	lexer.And:     2,
@@ -234,6 +240,8 @@ func (p *parser) failAt(tok lexer.Token, msg string) *Error {
 
 // offsetPos maps a byte offset to a 1-based line/column with the same
 // newline accounting as the lexer (CRLF collapses, lone CR is a break).
+// Canonical rule lives in lexer.skipSpaceAndComments; parity is pinned
+// by TestParserErrorAfterBlockCommentNewlines.
 func offsetPos(src string, off int) lexer.Pos {
 	if off > len(src) {
 		off = len(src)
@@ -430,34 +438,33 @@ func (p *parser) parsePostfix() (Expr, error) {
 	return p.parseCallArgs(ident)
 }
 
+// parseCallArgs parses `(args)` after the callee name. A trailing comma
+// is intentional (Go-like): `f(x,)` parses exactly like `f(x)` — one
+// span formula, one return.
 func (p *parser) parseCallArgs(fn *Ident) (Expr, error) {
 	p.advance()
-	if p.peek().Kind == lexer.RParen {
-		end := p.advance()
-		return &CallExpr{Func: fn, Span: lexer.Span{Start: fn.Span.Start, End: end.Span.End}}, nil
-	}
 	var args []Expr
+	var end lexer.Token
 	for {
+		if p.peek().Kind == lexer.RParen {
+			end = p.advance()
+			break
+		}
 		arg, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
 		args = append(args, arg)
-		next := p.peek()
-		switch next.Kind {
+		switch next := p.peek(); next.Kind {
 		case lexer.Comma:
 			p.advance()
-			if p.peek().Kind == lexer.RParen {
-				end := p.advance()
-				return &CallExpr{Func: fn, Args: args, Span: lexer.Span{Start: fn.Span.Start, End: end.Span.End}}, nil
-			}
 		case lexer.RParen:
-			end := p.advance()
-			return &CallExpr{Func: fn, Args: args, Span: lexer.Span{Start: fn.Span.Start, End: end.Span.End}}, nil
+			// Consumed at the top of the next iteration.
 		default:
 			return nil, p.failAt(next, fmt.Sprintf("expected %q or %q, got %s", ",", ")", describe(next)))
 		}
 	}
+	return &CallExpr{Func: fn, Args: args, Span: lexer.Span{Start: fn.Span.Start, End: end.Span.End}}, nil
 }
 
 func (p *parser) parsePrimary() (Expr, error) {
@@ -470,9 +477,9 @@ func (p *parser) parsePrimary() (Expr, error) {
 	case lexer.String:
 		return &StringLit{Value: tok.Lit, Span: tok.Span}, nil
 	case lexer.True:
-		return &BoolLit{Value: true, Span: tok.Span}, nil
+		return &BoolLit{Val: true, Span: tok.Span}, nil
 	case lexer.False:
-		return &BoolLit{Value: false, Span: tok.Span}, nil
+		return &BoolLit{Val: false, Span: tok.Span}, nil
 	case lexer.Nil:
 		return &NilLit{Span: tok.Span}, nil
 	case lexer.LParen:

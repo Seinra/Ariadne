@@ -113,8 +113,8 @@ func TestParseLeavesAndCalls(t *testing.T) {
 				if !ok {
 					t.Fatalf("stmt type = %T, want *parser.BoolLit", prog.Stmts[0])
 				}
-				if lit.Value != true {
-					t.Fatalf("value = false, want true")
+				if lit.Val != true {
+					t.Fatalf("val = false, want true")
 				}
 				if lit.Span != (lexer.Span{Start: 0, End: 4}) {
 					t.Fatalf("span = %+v, want {0 4}", lit.Span)
@@ -130,8 +130,8 @@ func TestParseLeavesAndCalls(t *testing.T) {
 				if !ok {
 					t.Fatalf("stmt type = %T, want *parser.BoolLit", prog.Stmts[0])
 				}
-				if lit.Value != false {
-					t.Fatalf("value = true, want false")
+				if lit.Val != false {
+					t.Fatalf("val = true, want false")
 				}
 			},
 		},
@@ -213,7 +213,7 @@ func TestParseLeavesAndCalls(t *testing.T) {
 					t.Fatalf("inner = %+v, want g {2 6}", inner)
 				}
 				flag, ok := call.Args[1].(*parser.BoolLit)
-				if !ok || flag.Value != true || flag.Span != (lexer.Span{Start: 8, End: 12}) {
+				if !ok || flag.Val != true || flag.Span != (lexer.Span{Start: 8, End: 12}) {
 					t.Fatalf("arg1 = %+v, want BoolLit true {8 12}", call.Args[1])
 				}
 			},
@@ -534,5 +534,27 @@ func TestParsePassesLexerErrorsThrough(t *testing.T) {
 	var parseErr *parser.Error
 	if errors.As(err, &parseErr) {
 		t.Fatalf("error = %v, want no *parser.Error for lexer failures", err)
+	}
+}
+
+func TestParserErrorAfterBlockCommentNewlines(t *testing.T) {
+	// R2-newline-drift parity: offsetPos must agree with the lexer on
+	// CRLF collapsing and lone-CR breaks after a block comment.
+	// NOTE: the bad token must lex cleanly (`$` would fail in the
+	// lexer as *lexer.Error); `if {` fails in the parser instead.
+	_, err := parser.Parse("/* a\rb */ if {")
+	if err == nil {
+		t.Fatal("Parse = nil, want error after comment")
+	}
+	var perr *parser.Error
+	if !errors.As(err, &perr) {
+		t.Fatalf("error type = %T, want *parser.Error", err)
+	}
+	want := lexer.Pos{Offset: 13, Line: 2, Column: 9}
+	if perr.Pos != want {
+		t.Fatalf("pos = %+v, want %+v", perr.Pos, want)
+	}
+	if perr.Span.Start != 13 {
+		t.Fatalf("error span start = %d, want 13", perr.Span.Start)
 	}
 }
