@@ -2,6 +2,7 @@ package lexer_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/Seinra/ariadne/internal/lexer"
@@ -484,5 +485,79 @@ func TestCommentsCRLF(t *testing.T) {
 	}
 	if comments[0].Text != "// t" {
 		t.Fatalf("comment text = %q, want %q", comments[0].Text, "// t")
+	}
+}
+
+func TestBlockCommentLoneCRBumpsLine(t *testing.T) {
+	// R3-001: lone CR inside a block comment must bump Line like outside.
+	// Line is observed through the Pos of the first error after the comment.
+	_, err := lexer.Scan("/* a\rb */ $")
+	if err == nil {
+		t.Fatal("Scan = nil, want error after comment")
+	}
+	var lerr *lexer.Error
+	if !errors.As(err, &lerr) {
+		t.Fatalf("error type = %T, want *lexer.Error", err)
+	}
+	want := lexer.Pos{Offset: 10, Line: 2, Column: 6}
+	if lerr.Pos != want {
+		t.Fatalf("pos = %+v, want %+v", lerr.Pos, want)
+	}
+	if lerr.Span.Start != 10 {
+		t.Fatalf("error span start = %d, want 10", lerr.Span.Start)
+	}
+}
+
+func TestScanRejectsNonASCII(t *testing.T) {
+	// R3-002: non-ASCII bytes are forbidden at Scan level.
+	for _, src := range []string{"α", "aα", "if α"} {
+		t.Run(src, func(t *testing.T) {
+			_, err := lexer.Scan(src)
+			if err == nil {
+				t.Fatalf("Scan(%q) = nil, want non-ASCII error", src)
+			}
+			var lerr *lexer.Error
+			if !errors.As(err, &lerr) {
+				t.Fatalf("error type = %T, want *lexer.Error", err)
+			}
+		})
+	}
+}
+
+func TestScanStringEmbeddedLineBreak(t *testing.T) {
+	// R3-003: raw line breaks inside strings are unterminated-string errors.
+	for _, src := range []string{"\"a\nb\"", "\"a\rb\""} {
+		t.Run(fmt.Sprintf("%q", src), func(t *testing.T) {
+			_, err := lexer.Scan(src)
+			if err == nil {
+				t.Fatalf("Scan(%q) = nil, want unterminated string error", src)
+			}
+			var lerr *lexer.Error
+			if !errors.As(err, &lerr) {
+				t.Fatalf("error type = %T, want *lexer.Error", err)
+			}
+		})
+	}
+}
+
+func TestKindStringCoversDelimiters(t *testing.T) {
+	// R3-004: every delimiter/operator Kind has a diagnostic name.
+	cases := map[lexer.Kind]string{
+		lexer.LParen: "(", lexer.RParen: ")",
+		lexer.LBrace: "{", lexer.RBrace: "}",
+		lexer.LBracket: "[", lexer.RBracket: "]",
+		lexer.Comma: ",", lexer.Semicolon: ";", lexer.Colon: ":", lexer.Dot: ".",
+		lexer.Assign: "=", lexer.Eq: "==",
+		lexer.Not: "!", lexer.NotEq: "!=",
+		lexer.Plus: "+", lexer.Minus: "-", lexer.Star: "*", lexer.Slash: "/", lexer.Percent: "%",
+		lexer.Lt: "<", lexer.Le: "<=", lexer.Gt: ">", lexer.Ge: ">=",
+		lexer.Amp: "&", lexer.And: "&&",
+		lexer.Pipe: "|", lexer.Or: "||",
+		lexer.Define: ":=",
+	}
+	for kind, want := range cases {
+		if kind.String() != want {
+			t.Fatalf("Kind(%d).String() = %q, want %q", int(kind), kind.String(), want)
+		}
 	}
 }

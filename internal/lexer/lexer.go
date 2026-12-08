@@ -302,33 +302,50 @@ func (l *Lexer) skipSpaceAndComments() error {
 			continue
 		}
 		if c == '/' && l.off+1 < len(l.src) && l.src[l.off+1] == '*' {
-			start := l.off
-			startPos := l.pos()
-			l.off += 2
-			l.col += 2
-			closed := false
-			for l.off < len(l.src) {
-				if l.src[l.off] == '*' && l.off+1 < len(l.src) && l.src[l.off+1] == '/' {
-					l.off += 2
-					l.col += 2
-					closed = true
-					break
-				}
-				if l.src[l.off] == '\r' && l.off+1 < len(l.src) && l.src[l.off+1] == '\n' {
-					l.off++
-					l.col++
-					continue
-				}
-				l.advance()
+			if err := l.skipBlockComment(); err != nil {
+				return err
 			}
-			if !closed {
-				return l.failf(start, startPos, "unterminated block comment")
-			}
-			l.comments = append(l.comments, Comment{Text: l.src[start:l.off], Span: Span{Start: start, End: l.off}})
 			continue
 		}
 		return nil
 	}
+	return nil
+}
+
+// skipBlockComment consumes one /* ... */ comment starting at l.off
+// (which must point at '/'), recording its span. Line accounting
+// mirrors skipSpaceAndComments: CRLF collapses, lone CR is a newline.
+func (l *Lexer) skipBlockComment() error {
+	start := l.off
+	startPos := l.pos()
+	l.off += 2
+	l.col += 2
+	closed := false
+	for l.off < len(l.src) {
+		if l.src[l.off] == '*' && l.off+1 < len(l.src) && l.src[l.off+1] == '/' {
+			l.off += 2
+			l.col += 2
+			closed = true
+			break
+		}
+		if l.src[l.off] == '\r' && l.off+1 < len(l.src) && l.src[l.off+1] == '\n' {
+			l.off++
+			l.col++
+			continue
+		}
+		if l.src[l.off] == '\r' {
+			// Lone CR acts as a newline (mirrors skipSpaceAndComments).
+			l.off++
+			l.line++
+			l.col = 1
+			continue
+		}
+		l.advance()
+	}
+	if !closed {
+		return l.failf(start, startPos, "unterminated block comment")
+	}
+	l.comments = append(l.comments, Comment{Text: l.src[start:l.off], Span: Span{Start: start, End: l.off}})
 	return nil
 }
 
