@@ -1,0 +1,12 @@
+# Rule 15 v1.13: every manifest-tracked glob is also gitignored here.
+# The manifest itself (.private) is never ignored.
+openspec/
+odd/
+.loop-modules/
+ARIADNE_LOOP.md
+loop-config.yaml
+evidence/
+scratch/
+# Conduit runtime (skill conduit-tracking): gitignore-only, never in .private
+.conduit-pool/
+.conduit-worktrees/

@@ -1,0 +1,17 @@
+# Conduit artifact store manifest (Rule 15, gitignore-lite dialect)
+# Agent work artifacts only — paths/globs listed here, never content.
+# Same migration (Rule 15 v1.13): every glob tracked here is also gitignored.
+# Incubated change specs (archived on close, never standing truth)
+openspec/
+# ODD track: feature actas + mirrors (working state, never official)
+odd/
+# Loop protocol: hub + modules + STATUS + metrics (local governance)
+.loop-modules/
+# Loop hub (identity + governance, disk + pool only)
+ARIADNE_LOOP.md
+# Loop machine state (legacy phases + gates, STATUS reconciles)
+loop-config.yaml
+# Run evidence: receipts, findings, captures (intake only, never verbatim out)
+evidence/
+# Ephemeral drafts (promote or drop)
+scratch/

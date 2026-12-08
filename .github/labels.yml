@@ -1,0 +1,120 @@
+---
+# Ariadne issue labels — source of truth for the label set.
+#
+# Adapted from Astrin `.github/labels.yml`: same
+# `type:*`/`priority:*`/`status:*` conventions, `area:*` remapped to
+# Ariadne surfaces (frontend/checker/runtime/budget/trace/loop).
+# Astrin-only areas (engine/tui/installer) intentionally NOT carried over.
+#
+# Sync label by label with the GitHub CLI:
+#
+#   gh label create <name> --force --color <color> --description "<description>"
+#
+# Conventions: `type:*` what kind of work · `area:*` where it lives ·
+# `priority:p0-p3` urgency · `status:*` workflow state. `size:exception`
+# is a repo convention (>400 changed lines with explicit owner OK) —
+# never applied by automation, owner-only.
+#
+# Security issues are reported PRIVATELY, never filed
+# as public issues with details.
+
+# ---- type: what kind of work ----
+- name: "type:bug"
+  color: "d73a4a"
+  description: "Something isn't working"
+- name: "type:breaking-change"
+  color: "b60205"
+  description: "Breaking change"
+- name: "type:refactor"
+  color: "fbca04"
+  description: "Code refactoring"
+- name: "type:test"
+  color: "d4c5f9"
+  description: "Tests only"
+- name: "type:regression"
+  color: "b60205"
+  description: "Broke something that used to work"
+- name: "type:feature"
+  color: "0e8a16"
+  description: "New capability"
+- name: "type:enhancement"
+  color: "a2eeef"
+  description: "Improvement to existing behavior"
+- name: "type:docs"
+  color: "0075ca"
+  description: "Documentation, specs, or loop content"
+- name: "type:chore"
+  color: "fef2c0"
+  description: "Maintenance with no behavior change"
+- name: "type:tests"
+  color: "c2e0c6"
+  description: "Tests, goldens, or verification only"
+- name: "type:security"
+  color: "ee0701"
+  description: "Security: report PRIVATELY, no details in the issue"
+- name: "type:question"
+  color: "d876e3"
+  description: "Further information requested"
+- name: "good first issue"
+  color: "7057ff"
+  description: "Good for newcomers"
+- name: "help wanted"
+  color: "008672"
+  description: "Extra attention is needed"
+
+# ---- area: where it lives (Ariadne surfaces) ----
+- name: "area:frontend"
+  color: "1d76db"
+  description: "Lexer and parser (Go-minimal surface)"
+- name: "area:checker"
+  color: "5319e7"
+  description: "Static pre-flight checker (total rejection)"
+- name: "area:runtime"
+  color: "d93f0b"
+  description: "Interpreter (quota-abiding execution)"
+- name: "area:budget"
+  color: "fbca04"
+  description: "Unified Budget steps/mem/wall/out"
+- name: "area:trace"
+  color: "0b7285"
+  description: "Canonical trace artifact + LangVersion stamp"
+- name: "area:loop"
+  color: "6e6e6e"
+  description: "Agent loop, skills, and repo meta"
+
+# ---- priority ----
+- name: "priority:p0-critical"
+  color: "b60205"
+  description: "Ship-stopper, act now"
+- name: "priority:p1-high"
+  color: "d93f0b"
+  description: "Next up after p0"
+- name: "priority:p2-normal"
+  color: "fbca04"
+  description: "Default urgency"
+- name: "priority:p3-low"
+  color: "0e8a16"
+  description: "Nice to have, no rush"
+
+# ---- status ----
+- name: "status:triage"
+  color: "ededed"
+  description: "New, needs triage decision"
+- name: "status:blocked"
+  color: "ffffff"
+  description: "Waiting on something outside this repo"
+- name: "status:approved"
+  color: "2ea043"
+  description: "Approved by owner — ready to implement or merge"
+- name: "status:in-progress"
+  color: "fbca04"
+  description: "Someone is working on this"
+- name: "status:in-review"
+  color: "5319e7"
+  description: "Has a branch or PR awaiting review"
+- name: "status:done"
+  color: "0e8a16"
+  description: "Work complete, awaiting close"
+- name: "size:exception"
+  color: "000000"
+  description: ">400-line slice, owner-approved. Never by automation."
