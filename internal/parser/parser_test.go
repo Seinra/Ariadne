@@ -492,7 +492,7 @@ func TestParseErrorsCarryPosition(t *testing.T) {
 		wantSpan lexer.Span
 	}{
 		{name: "for statement waits for T4", src: "for", wantPart: "for", wantPos: lexer.Pos{Offset: 0, Line: 1, Column: 1}, wantSpan: lexer.Span{Start: 0, End: 3}},
-		{name: "for inside block", src: "{ for }", wantPart: "for", wantPos: lexer.Pos{Offset: 2, Line: 1, Column: 3}, wantSpan: lexer.Span{Start: 2, End: 5}},
+		{name: "for inside block needs binding", src: "{ for }", wantPart: "for", wantPos: lexer.Pos{Offset: 6, Line: 1, Column: 7}, wantSpan: lexer.Span{Start: 6, End: 7}},
 		{name: "for on second line", src: "if x { y }\nfor", wantPart: "for", wantPos: lexer.Pos{Offset: 11, Line: 2, Column: 1}, wantSpan: lexer.Span{Start: 11, End: 14}},
 		{name: "stray brace", src: "}", wantPart: "expected expression", wantPos: lexer.Pos{Offset: 0, Line: 1, Column: 1}, wantSpan: lexer.Span{Start: 0, End: 1}},
 		{name: "else without if", src: "else { }", wantPart: "expected expression", wantPos: lexer.Pos{Offset: 0, Line: 1, Column: 1}, wantSpan: lexer.Span{Start: 0, End: 4}},
@@ -556,5 +556,284 @@ func TestParserErrorAfterBlockCommentNewlines(t *testing.T) {
 	}
 	if perr.Span.Start != 13 {
 		t.Fatalf("error span start = %d, want 13", perr.Span.Start)
+	}
+}
+
+func TestParseForInBlock(t *testing.T) {
+	// T4: `for x in xs { }` parses ONLY in Block bodies.
+	src := "{ for x in xs { f(x) } }"
+	prog := mustParse(t, src)
+	if len(prog.Stmts) != 1 {
+		t.Fatalf("stmts = %d, want 1", len(prog.Stmts))
+	}
+	block, ok := prog.Stmts[0].(*parser.Block)
+	if !ok {
+		t.Fatalf("stmt type = %T, want *parser.Block", prog.Stmts[0])
+	}
+	if block.Span != (lexer.Span{Start: 0, End: 24}) {
+		t.Fatalf("block span = %+v, want {0 24}", block.Span)
+	}
+	if len(block.Stmts) != 1 {
+		t.Fatalf("block stmts = %d, want 1", len(block.Stmts))
+	}
+	loop, ok := block.Stmts[0].(*parser.ForStmt)
+	if !ok {
+		t.Fatalf("stmt type = %T, want *parser.ForStmt", block.Stmts[0])
+	}
+	if loop.Var == nil || loop.Var.Name != "x" || loop.Var.Span != (lexer.Span{Start: 6, End: 7}) {
+		t.Fatalf("var = %+v, want Ident x {6 7}", loop.Var)
+	}
+	iter, ok := loop.Iter.(*parser.Ident)
+	if !ok || iter.Name != "xs" || iter.Span != (lexer.Span{Start: 11, End: 13}) {
+		t.Fatalf("iter = %+v, want Ident xs {11 13}", loop.Iter)
+	}
+	if loop.Body == nil || loop.Body.Span != (lexer.Span{Start: 14, End: 22}) {
+		t.Fatalf("body span = %+v, want {14 22}", loop.Body)
+	}
+	if loop.Span != (lexer.Span{Start: 2, End: 22}) {
+		t.Fatalf("for span = %+v, want {2 22}", loop.Span)
+	}
+	if len(loop.Body.Stmts) != 1 {
+		t.Fatalf("body stmts = %d, want 1", len(loop.Body.Stmts))
+	}
+	call, ok := loop.Body.Stmts[0].(*parser.CallExpr)
+	if !ok || call.Span != (lexer.Span{Start: 16, End: 20}) {
+		t.Fatalf("body[0] = %+v, want CallExpr {16 20}", loop.Body.Stmts[0])
+	}
+}
+
+func TestParseTopLevelForRejected(t *testing.T) {
+	// T4: Program-level `for` is a positioned rejection naming the top-level rule.
+	tests := []struct {
+		name     string
+		src      string
+		wantPos  lexer.Pos
+		wantSpan lexer.Span
+	}{
+		{name: "top level single line", src: "for x in xs { f(x) }", wantPos: lexer.Pos{Offset: 0, Line: 1, Column: 1}, wantSpan: lexer.Span{Start: 0, End: 3}},
+		{name: "top level second line", src: "if x { y }\nfor x in xs { y }", wantPos: lexer.Pos{Offset: 11, Line: 2, Column: 1}, wantSpan: lexer.Span{Start: 11, End: 14}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mustParseError(t, tc.src)
+			for _, part := range []string{"for", "Program", "rule"} {
+				if !strings.Contains(got.Msg, part) {
+					t.Fatalf("msg = %q, want substring %q", got.Msg, part)
+				}
+			}
+			if got.Pos != tc.wantPos {
+				t.Fatalf("pos = %+v, want %+v", got.Pos, tc.wantPos)
+			}
+			if got.Span != tc.wantSpan {
+				t.Fatalf("span = %+v, want %+v", got.Span, tc.wantSpan)
+			}
+		})
+	}
+}
+
+func TestParseReservedRejected(t *testing.T) {
+	// T4: any Reserved token in statement/expression position is a
+	// positioned error naming the word and the rule.
+	words := []string{"func", "import", "package", "go", "defer", "chan", "load", "def", "lambda", "spawn", "race", "cancel", "await", "yield", "class", "global", "nonlocal", "async"}
+	for _, w := range words {
+		t.Run("stmt "+w, func(t *testing.T) {
+			got := mustParseError(t, w)
+			if !strings.Contains(got.Msg, w) {
+				t.Fatalf("msg = %q, want word %q", got.Msg, w)
+			}
+			for _, part := range []string{"reserved", "rule"} {
+				if !strings.Contains(got.Msg, part) {
+					t.Fatalf("msg = %q, want substring %q", got.Msg, part)
+				}
+			}
+			wantPos := lexer.Pos{Offset: 0, Line: 1, Column: 1}
+			wantSpan := lexer.Span{Start: 0, End: len(w)}
+			if got.Pos != wantPos {
+				t.Fatalf("pos = %+v, want %+v", got.Pos, wantPos)
+			}
+			if got.Span != wantSpan {
+				t.Fatalf("span = %+v, want %+v", got.Span, wantSpan)
+			}
+		})
+		t.Run("expr "+w, func(t *testing.T) {
+			src := "f(" + w + ")"
+			got := mustParseError(t, src)
+			if !strings.Contains(got.Msg, w) {
+				t.Fatalf("msg = %q, want word %q", got.Msg, w)
+			}
+			for _, part := range []string{"reserved", "rule"} {
+				if !strings.Contains(got.Msg, part) {
+					t.Fatalf("msg = %q, want substring %q", got.Msg, part)
+				}
+			}
+			wantPos := lexer.Pos{Offset: 2, Line: 1, Column: 3}
+			wantSpan := lexer.Span{Start: 2, End: 2 + len(w)}
+			if got.Pos != wantPos {
+				t.Fatalf("pos = %+v, want %+v", got.Pos, wantPos)
+			}
+			if got.Span != wantSpan {
+				t.Fatalf("span = %+v, want %+v", got.Span, wantSpan)
+			}
+		})
+	}
+}
+
+func TestParseForWithoutIn(t *testing.T) {
+	// T4: `for` without the `in` match rejects at the offending token.
+	tests := []struct {
+		name     string
+		src      string
+		wantPos  lexer.Pos
+		wantSpan lexer.Span
+	}{
+		{name: "missing in before brace", src: "{ for x { y } }", wantPos: lexer.Pos{Offset: 8, Line: 1, Column: 9}, wantSpan: lexer.Span{Start: 8, End: 9}},
+		{name: "ident where in expected", src: "{ for x xs { y } }", wantPos: lexer.Pos{Offset: 8, Line: 1, Column: 9}, wantSpan: lexer.Span{Start: 8, End: 10}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mustParseError(t, tc.src)
+			for _, part := range []string{"in", "for", "rule"} {
+				if !strings.Contains(got.Msg, part) {
+					t.Fatalf("msg = %q, want substring %q", got.Msg, part)
+				}
+			}
+			if got.Pos != tc.wantPos {
+				t.Fatalf("pos = %+v, want %+v", got.Pos, tc.wantPos)
+			}
+			if got.Span != tc.wantSpan {
+				t.Fatalf("span = %+v, want %+v", got.Span, tc.wantSpan)
+			}
+		})
+	}
+}
+
+func TestParseForNonIdentBinding(t *testing.T) {
+	// T4: the `for` binding must be a plain Ident.
+	tests := []struct {
+		name     string
+		src      string
+		wantPart []string
+		wantPos  lexer.Pos
+		wantSpan lexer.Span
+	}{
+		{name: "int binding", src: "{ for 1 in xs { y } }", wantPart: []string{"identifier", "binding", "for", "rule"}, wantPos: lexer.Pos{Offset: 6, Line: 1, Column: 7}, wantSpan: lexer.Span{Start: 6, End: 7}},
+		{name: "string binding", src: "{ for \"x\" in xs { y } }", wantPart: []string{"identifier", "binding", "for", "rule"}, wantPos: lexer.Pos{Offset: 6, Line: 1, Column: 7}, wantSpan: lexer.Span{Start: 6, End: 9}},
+		{name: "keyword binding", src: "{ for true in xs { y } }", wantPart: []string{"identifier", "binding", "for", "rule"}, wantPos: lexer.Pos{Offset: 6, Line: 1, Column: 7}, wantSpan: lexer.Span{Start: 6, End: 10}},
+		{name: "reserved binding", src: "{ for func in xs { y } }", wantPart: []string{"func", "reserved", "for", "rule"}, wantPos: lexer.Pos{Offset: 6, Line: 1, Column: 7}, wantSpan: lexer.Span{Start: 6, End: 10}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mustParseError(t, tc.src)
+			for _, part := range tc.wantPart {
+				if !strings.Contains(got.Msg, part) {
+					t.Fatalf("msg = %q, want substring %q", got.Msg, part)
+				}
+			}
+			if got.Pos != tc.wantPos {
+				t.Fatalf("pos = %+v, want %+v", got.Pos, tc.wantPos)
+			}
+			if got.Span != tc.wantSpan {
+				t.Fatalf("span = %+v, want %+v", got.Span, tc.wantSpan)
+			}
+		})
+	}
+}
+
+func TestParseNestedForInBlock(t *testing.T) {
+	// T4: for-in-block nests (block bodies only, never top level).
+	src := "{ for x in xs { for y in ys { f(x) } } }"
+	prog := mustParse(t, src)
+	outer, ok := prog.Stmts[0].(*parser.Block)
+	if !ok {
+		t.Fatalf("stmt type = %T, want *parser.Block", prog.Stmts[0])
+	}
+	if len(outer.Stmts) != 1 {
+		t.Fatalf("outer stmts = %d, want 1", len(outer.Stmts))
+	}
+	first, ok := outer.Stmts[0].(*parser.ForStmt)
+	if !ok {
+		t.Fatalf("outer[0] type = %T, want *parser.ForStmt", outer.Stmts[0])
+	}
+	if first.Var.Name != "x" {
+		t.Fatalf("outer var = %q, want x", first.Var.Name)
+	}
+	if len(first.Body.Stmts) != 1 {
+		t.Fatalf("outer body stmts = %d, want 1", len(first.Body.Stmts))
+	}
+	inner, ok := first.Body.Stmts[0].(*parser.ForStmt)
+	if !ok {
+		t.Fatalf("inner type = %T, want *parser.ForStmt", first.Body.Stmts[0])
+	}
+	if inner.Var.Name != "y" {
+		t.Fatalf("inner var = %q, want y", inner.Var.Name)
+	}
+	it, ok := inner.Iter.(*parser.Ident)
+	if !ok || it.Name != "ys" {
+		t.Fatalf("inner iter = %+v, want Ident ys", inner.Iter)
+	}
+	if inner.Span.Start <= first.Span.Start || inner.Span.End >= first.Span.End {
+		t.Fatalf("inner span %+v not nested in outer %+v", inner.Span, first.Span)
+	}
+	if first.Span.Start != 2 {
+		t.Fatalf("outer for span = %+v, want start 2", first.Span)
+	}
+	// for inside if-branch blocks also parses (branch bodies are Blocks).
+	prog = mustParse(t, "if c { for x in xs { f(x) } }")
+	cond, ok := prog.Stmts[0].(*parser.IfStmt)
+	if !ok {
+		t.Fatalf("stmt type = %T, want *parser.IfStmt", prog.Stmts[0])
+	}
+	if len(cond.Then.Stmts) != 1 {
+		t.Fatalf("then stmts = %d, want 1", len(cond.Then.Stmts))
+	}
+	if _, ok := cond.Then.Stmts[0].(*parser.ForStmt); !ok {
+		t.Fatalf("then[0] type = %T, want *parser.ForStmt", cond.Then.Stmts[0])
+	}
+}
+
+func TestInStaysIdentParsing(t *testing.T) {
+	// T4: `in` is an ordinary Ident everywhere else.
+	prog := mustParse(t, "in")
+	ident, ok := prog.Stmts[0].(*parser.Ident)
+	if !ok || ident.Name != "in" || ident.Span != (lexer.Span{Start: 0, End: 2}) {
+		t.Fatalf("stmt = %+v, want Ident in {0 2}", prog.Stmts[0])
+	}
+	prog = mustParse(t, "f(in)")
+	call, ok := prog.Stmts[0].(*parser.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		t.Fatalf("stmt = %+v, want CallExpr with 1 arg", prog.Stmts[0])
+	}
+	arg, ok := call.Args[0].(*parser.Ident)
+	if !ok || arg.Name != "in" || arg.Span != (lexer.Span{Start: 2, End: 4}) {
+		t.Fatalf("arg = %+v, want Ident in {2 4}", call.Args[0])
+	}
+	prog = mustParse(t, "if in { in }")
+	stmt, ok := prog.Stmts[0].(*parser.IfStmt)
+	if !ok {
+		t.Fatalf("stmt type = %T, want *parser.IfStmt", prog.Stmts[0])
+	}
+	cond, ok := stmt.Cond.(*parser.Ident)
+	if !ok || cond.Name != "in" {
+		t.Fatalf("cond = %+v, want Ident in", stmt.Cond)
+	}
+	// `in` works as the for binding and as the iterable.
+	prog = mustParse(t, "{ for in in xs { in } }")
+	block := prog.Stmts[0].(*parser.Block)
+	loop, ok := block.Stmts[0].(*parser.ForStmt)
+	if !ok {
+		t.Fatalf("stmt type = %T, want *parser.ForStmt", block.Stmts[0])
+	}
+	if loop.Var.Name != "in" {
+		t.Fatalf("var = %q, want in", loop.Var.Name)
+	}
+	prog = mustParse(t, "{ for x in in { x } }")
+	block = prog.Stmts[0].(*parser.Block)
+	loop, ok = block.Stmts[0].(*parser.ForStmt)
+	if !ok {
+		t.Fatalf("stmt type = %T, want *parser.ForStmt", block.Stmts[0])
+	}
+	it, ok := loop.Iter.(*parser.Ident)
+	if !ok || it.Name != "in" {
+		t.Fatalf("iter = %+v, want Ident in", loop.Iter)
 	}
 }

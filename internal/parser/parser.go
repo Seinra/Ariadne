@@ -6,9 +6,14 @@
 // blocks, if/else (else optional, else-if chains), call expressions,
 // identifiers, and int/string/bool/nil literals over the exact lexer
 // surface. There is no evaluation and no type or arity checking —
-// that is T5. The `for` keyword atom exists in the lexer but its
-// grammar waits for T4, so a `for` statement here is a positioned
-// parse error. Binary and unary operators keep their shape in the
+// that is T5. T4 adds the single iteration form `for x in xs { }`
+// (S2): it parses ONLY in Block bodies, where x must be a plain
+// Ident, `in` is a contextual Ident match, xs is any Expr, and the
+// body is a Block. A Program-level `for` is a positioned rejection
+// naming the top-level rule, and any Reserved token in
+// statement/expression position is a positioned rejection naming the
+// word and the rule; `in` stays an ordinary Ident elsewhere.
+// Binary and unary operators keep their shape in the
 // tree (BinaryExpr/UnaryExpr) with Go-like precedence; assignment,
 // field access, and indexing are not T3 grammar and fail positioned.
 //
@@ -73,6 +78,19 @@ type IfStmt struct {
 
 func (s *IfStmt) stmtNode()            {}
 func (s *IfStmt) NodeSpan() lexer.Span { return s.Span }
+
+// ForStmt is `for x in xs body` (T4, S2): Var is the plain-Ident
+// binding, Iter is any Expr, Body is the Block. It parses ONLY in
+// Block bodies; a Program-level `for` is a positioned rejection.
+type ForStmt struct {
+	Var  *Ident
+	Iter Expr
+	Body *Block
+	Span lexer.Span
+}
+
+func (s *ForStmt) stmtNode()            {}
+func (s *ForStmt) NodeSpan() lexer.Span { return s.Span }
 
 // CallExpr is `name(args)`; the callee must be an identifier in T3.
 type CallExpr struct {
@@ -270,11 +288,14 @@ func offsetPos(src string, off int) lexer.Pos {
 	return lexer.Pos{Offset: off, Line: line, Column: col}
 }
 
-// describe renders a token for diagnostics.
+// describe renders a token for diagnostics. Reserved tokens render
+// with their word so rejections name the word and the rule.
 func describe(tok lexer.Token) string {
 	switch tok.Kind {
 	case lexer.EOF:
 		return "end of input"
+	case lexer.Reserved:
+		return fmt.Sprintf("reserved word %q", tok.Lit)
 	case lexer.Ident, lexer.Int, lexer.String:
 		return fmt.Sprintf("%s(%q)", tok.Kind, tok.Lit)
 	default:
@@ -293,6 +314,9 @@ func (p *parser) parseProgram() (*Program, error) {
 			p.advance()
 			continue
 		}
+		if tok.Kind == lexer.For {
+			return nil, p.failAt(tok, "for statement not allowed at top level (rule: Program; for only in Block bodies)")
+		}
 		stmt, err := p.parseStatement()
 		if err != nil {
 			return nil, err
@@ -303,12 +327,15 @@ func (p *parser) parseProgram() (*Program, error) {
 }
 
 func (p *parser) parseStatement() (Stmt, error) {
+	if p.peek().Kind == lexer.Reserved {
+		tok := p.peek()
+		return nil, p.failAt(tok, fmt.Sprintf("reserved word %q not allowed here (rule: statement)", tok.Lit))
+	}
 	switch p.peek().Kind {
 	case lexer.If:
 		return p.parseIf()
 	case lexer.For:
-		tok := p.peek()
-		return nil, p.failAt(tok, "for statement not supported here (T4 filter grammar)")
+		return p.parseFor()
 	case lexer.LBrace:
 		return p.parseBlock()
 	default:
@@ -337,6 +364,39 @@ func (p *parser) parseBlock() (*Block, error) {
 			stmts = append(stmts, stmt)
 		}
 	}
+}
+
+func (p *parser) parseFor() (*ForStmt, error) {
+	head := p.advance()
+	bindTok := p.peek()
+	if bindTok.Kind == lexer.Reserved {
+		return nil, p.failAt(bindTok, fmt.Sprintf("reserved word %q not allowed as for binding (rule: for)", bindTok.Lit))
+	}
+	if bindTok.Kind != lexer.Ident {
+		return nil, p.failAt(bindTok, fmt.Sprintf(`expected identifier binding after "for", got %s (rule: for)`, describe(bindTok)))
+	}
+	binding := p.advance()
+	v := &Ident{Name: binding.Lit, Span: binding.Span}
+	inTok := p.peek()
+	if inTok.Kind == lexer.Reserved {
+		return nil, p.failAt(inTok, fmt.Sprintf("reserved word %q not allowed here, expected \"in\" after for binding (rule: for)", inTok.Lit))
+	}
+	if inTok.Kind != lexer.Ident || inTok.Lit != "in" {
+		return nil, p.failAt(inTok, fmt.Sprintf(`expected "in" after for binding, got %s (rule: for)`, describe(inTok)))
+	}
+	p.advance()
+	iter, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().Kind != lexer.LBrace {
+		return nil, p.failAt(p.peek(), fmt.Sprintf(`expected "{" after for iterable, got %s (rule: for)`, describe(p.peek())))
+	}
+	body, err := p.parseBlock()
+	if err != nil {
+		return nil, err
+	}
+	return &ForStmt{Var: v, Iter: iter, Body: body, Span: lexer.Span{Start: head.Span.Start, End: body.Span.End}}, nil
 }
 
 func (p *parser) parseIf() (*IfStmt, error) {
@@ -469,6 +529,9 @@ func (p *parser) parseCallArgs(fn *Ident) (Expr, error) {
 
 func (p *parser) parsePrimary() (Expr, error) {
 	tok := p.advance()
+	if tok.Kind == lexer.Reserved {
+		return nil, p.failAt(tok, fmt.Sprintf("reserved word %q not allowed here (rule: expression)", tok.Lit))
+	}
 	switch tok.Kind {
 	case lexer.Ident:
 		return &Ident{Name: tok.Lit, Span: tok.Span}, nil
