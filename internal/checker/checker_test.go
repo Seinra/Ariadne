@@ -138,7 +138,7 @@ func TestCheckAcceptsWellScopedPrograms(t *testing.T) {
 		{name: "nil literal needs no binding", src: "nil"},
 		{name: "allowed callee with literal arg", src: "f(1)"},
 		{name: "iter var visible in body", src: "{ for x in 1 { x } }"},
-		{name: "iter var visible in body only", src: "{ for x in 1 { x } }"},
+		{name: "iter var visible in nested body statement", src: "{ for x in 1 { if x { 1 } } }"},
 		{name: "sequential reuse after scope exit", src: "{ for x in 1 { x } for x in 2 { x } }"},
 		{name: "inner iter sees outer var", src: "{ for x in 1 { for y in x { y } } }"},
 		{name: "unary over bound var", src: "{ for x in 1 { !x } }"},

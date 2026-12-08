@@ -1,20 +1,23 @@
-// Package checker rejects unbound names before evaluation (S3) with
-// typed rule errors (S4 shape).
+// Package checker rejects unbound names before evaluation with typed
+// rule errors: every rejection names its rule and carries the exact
+// source span. It verifies three rules and nothing more.
 //
 // Check verifies three rules and nothing more: unbound Ident
 // references (rule undefined-name), callees outside the allowlist hook
 // (rule unbound-callable, naming the tool; a nil allow permits every
-// callee, matching the seam pre-gate behavior), and for-iteration
-// variables used outside their defining statement (rule out-of-scope).
+// callee — open by default, the host allowlist narrows it at
+// integration), and for-iteration variables used outside their defining statement (rule out-of-scope).
 // A for variable is bound only in its Body — the Iter is checked first,
 // against the enclosing scope, since it evaluates before the binding
 // takes effect at runtime. Referencing the variable after its
 // statement — or shadowing an enclosing live binding with a nested for
 // of the same name — is a positioned out-of-scope error, never silent. Int, string, bool, and nil literals need no binding.
 // Reserved words never reach this package (the parser rejects them).
-// Unknown future node types fail closed (rule unsupported-node)
-// instead of passing silently.
-// Arity and type tables are explicitly out of scope (T5 Log L19: the
+// Unknown future node types fail closed (rule unsupported-node):
+// unreachable by construction today — the switch below is exhaustive
+// and Stmt cannot be implemented outside the parser package — so a
+// new node type without a case errors loudly instead of passing
+// silently. Arity and type tables are explicitly out of scope: the
 // language has no declarations or callable signatures yet).
 //
 // Positions are single-line projections (line 1, column offset+1):
@@ -68,7 +71,7 @@ func Check(prog *parser.Program, allow func(name string) bool) error {
 		allow:    allow,
 	}
 	for _, stmt := range prog.Stmts {
-		if err := scope.checkStmt(stmt); err != nil {
+		if err := scope.checkNode(stmt); err != nil {
 			return err
 		}
 	}
@@ -94,11 +97,14 @@ func (s *scope) fail(rule, msg string, span lexer.Span) *Error {
 	return &Error{Rule: rule, Msg: msg, Pos: spanPos(span), Span: span}
 }
 
-func (s *scope) checkStmt(stmt parser.Stmt) error {
+// checkNode is the generic node visitor for both statement and
+// expression positions; checkExpr is the expression entry point and
+// forwards here. All scope invariants live in this one walk.
+func (s *scope) checkNode(stmt parser.Stmt) error {
 	switch node := stmt.(type) {
 	case *parser.Block:
 		for _, inner := range node.Stmts {
-			if err := s.checkStmt(inner); err != nil {
+			if err := s.checkNode(inner); err != nil {
 				return err
 			}
 		}
@@ -107,11 +113,11 @@ func (s *scope) checkStmt(stmt parser.Stmt) error {
 		if err := s.checkExpr(node.Cond); err != nil {
 			return err
 		}
-		if err := s.checkStmt(node.Then); err != nil {
+		if err := s.checkNode(node.Then); err != nil {
 			return err
 		}
 		if node.Else != nil {
-			if err := s.checkStmt(node.Else); err != nil {
+			if err := s.checkNode(node.Else); err != nil {
 				return err
 			}
 		}
@@ -149,7 +155,7 @@ func (s *scope) checkStmt(stmt parser.Stmt) error {
 }
 
 func (s *scope) checkExpr(expr parser.Expr) error {
-	return s.checkStmt(expr)
+	return s.checkNode(expr)
 }
 
 // checkFor binds Var in Body only: Iter is checked first, against the
@@ -169,7 +175,7 @@ func (s *scope) checkFor(stmt *parser.ForStmt) error {
 	s.declared[name] = true
 	s.bound[name] = true
 	defer delete(s.bound, name)
-	return s.checkStmt(stmt.Body)
+	return s.checkNode(stmt.Body)
 }
 
 // checkCall gates the callee through allow; the callee never consults
