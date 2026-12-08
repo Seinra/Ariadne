@@ -561,3 +561,128 @@ func TestKindStringCoversDelimiters(t *testing.T) {
 		}
 	}
 }
+
+func TestScanReservedKeywords(t *testing.T) {
+	// T2: true/false/nil are reserved keywords, never Ident.
+	cases := []struct {
+		name string
+		src  string
+		want []lexer.Kind
+	}{
+		{name: "true keyword", src: "true", want: []lexer.Kind{lexer.True, lexer.EOF}},
+		{name: "false keyword", src: "false", want: []lexer.Kind{lexer.False, lexer.EOF}},
+		{name: "nil keyword", src: "nil", want: []lexer.Kind{lexer.Nil, lexer.EOF}},
+		{name: "reserved in sequence", src: "true false nil", want: []lexer.Kind{lexer.True, lexer.False, lexer.Nil, lexer.EOF}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := kindsOf(scanKinds(t, tc.src))
+			if len(got) != len(tc.want) {
+				t.Fatalf("kinds = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("kinds[%d] = %v, want %v (all %v)", i, got[i], tc.want[i], got)
+				}
+			}
+		})
+	}
+}
+
+func TestReservedKeywordsNotIdent(t *testing.T) {
+	// T2: reserved words must not lex as Ident; prefixes still do.
+	for _, src := range []string{"true", "false", "nil"} {
+		toks := scanKinds(t, src)
+		if toks[0].Kind == lexer.Ident {
+			t.Fatalf("Scan(%q) Kind = Ident, want reserved keyword", src)
+		}
+		if toks[0].Lit != src {
+			t.Fatalf("Scan(%q) Lit = %q, want %q", src, toks[0].Lit, src)
+		}
+	}
+	for _, src := range []string{"truex", "falsey", "nilx", "atrue"} {
+		toks := scanKinds(t, src)
+		if toks[0].Kind != lexer.Ident {
+			t.Fatalf("Scan(%q) Kind = %v, want Ident", src, toks[0].Kind)
+		}
+	}
+}
+
+func TestKindStringCoversReserved(t *testing.T) {
+	// T2: new keyword Kinds have diagnostic names.
+	cases := map[lexer.Kind]string{
+		lexer.True: "true", lexer.False: "false", lexer.Nil: "nil",
+	}
+	for kind, want := range cases {
+		if kind.String() != want {
+			t.Fatalf("Kind(%d).String() = %q, want %q", int(kind), kind.String(), want)
+		}
+	}
+}
+
+func TestScanRejectsNonDecimalNumbers(t *testing.T) {
+	// T2: decimal-only ints; hex, float, rune literals are positioned errors.
+	cases := []struct {
+		name       string
+		src        string
+		wantOffset int
+		wantLine   int
+		wantCol    int
+	}{
+		{name: "hex lower", src: "0x1F", wantOffset: 0, wantLine: 1, wantCol: 1},
+		{name: "hex upper", src: "0X1F", wantOffset: 0, wantLine: 1, wantCol: 1},
+		{name: "hex after ident", src: "x 0x", wantOffset: 2, wantLine: 1, wantCol: 3},
+		{name: "float dot", src: "1.5", wantOffset: 0, wantLine: 1, wantCol: 1},
+		{name: "float exponent", src: "1e3", wantOffset: 0, wantLine: 1, wantCol: 1},
+		{name: "float exponent upper", src: "1E3", wantOffset: 0, wantLine: 1, wantCol: 1},
+		{name: "float second line", src: "x\n1.5", wantOffset: 2, wantLine: 2, wantCol: 1},
+		{name: "rune literal", src: "'a'", wantOffset: 0, wantLine: 1, wantCol: 1},
+		{name: "rune after ident", src: "x 'a'", wantOffset: 2, wantLine: 1, wantCol: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := lexer.Scan(tc.src)
+			if err == nil {
+				t.Fatalf("Scan(%q) = nil error, want positioned lexer error", tc.src)
+			}
+			var lerr *lexer.Error
+			if !errors.As(err, &lerr) {
+				t.Fatalf("Scan(%q) error type = %T, want *lexer.Error", tc.src, err)
+			}
+			if lerr.Pos.Offset != tc.wantOffset {
+				t.Fatalf("offset = %d, want %d (%v)", lerr.Pos.Offset, tc.wantOffset, lerr)
+			}
+			if lerr.Pos.Line != tc.wantLine {
+				t.Fatalf("line = %d, want %d (%v)", lerr.Pos.Line, tc.wantLine, lerr)
+			}
+			if lerr.Pos.Column != tc.wantCol {
+				t.Fatalf("column = %d, want %d (%v)", lerr.Pos.Column, tc.wantCol, lerr)
+			}
+			if lerr.Span.Start != tc.wantOffset {
+				t.Fatalf("error span start = %d, want %d", lerr.Span.Start, tc.wantOffset)
+			}
+		})
+	}
+}
+
+func TestScanStringInvalidEscapes(t *testing.T) {
+	// T2: \\0 \\x \\u are invalid; valid set stays exactly n t r " \\.
+	for _, src := range []string{`"a\0b"`, `"a\x41b"`, `"a\u0041b"`, `"\q"`} {
+		t.Run(src, func(t *testing.T) {
+			_, err := lexer.Scan(src)
+			if err == nil {
+				t.Fatalf("Scan(%q) = nil, want invalid-escape error", src)
+			}
+			var lerr *lexer.Error
+			if !errors.As(err, &lerr) {
+				t.Fatalf("error type = %T, want *lexer.Error", err)
+			}
+			if lerr.Pos.Offset != 0 || lerr.Pos.Line != 1 || lerr.Pos.Column != 1 {
+				t.Fatalf("pos = %+v, want {0 1 1}", lerr.Pos)
+			}
+			if lerr.Span.Start != 0 {
+				t.Fatalf("error span start = %d, want 0", lerr.Span.Start)
+			}
+		})
+	}
+}
