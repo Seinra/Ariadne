@@ -10,3 +10,8 @@ scratch/
 # Conduit runtime (skill conduit-tracking): gitignore-only, never in .private
 .conduit-pool/
 .conduit-worktrees/
+# Local tool indexes/state: regenerable, machine-specific — gitignore-only, never in .private
+.atl/
+.crystallize/
+.zvec-grep/
+.codegraph/
