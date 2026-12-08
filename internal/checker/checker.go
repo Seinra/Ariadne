@@ -6,10 +6,11 @@
 // (rule unbound-callable, naming the tool; a nil allow permits every
 // callee, matching the seam pre-gate behavior), and for-iteration
 // variables used outside their defining statement (rule out-of-scope).
-// A for variable is bound only in its Iter and Body: referencing it
-// after its statement — or shadowing an enclosing live binding with a
-// nested for of the same name — is a positioned out-of-scope error,
-// never silent. Int, string, bool, and nil literals need no binding.
+// A for variable is bound only in its Body — the Iter is checked first,
+// against the enclosing scope, since it evaluates before the binding
+// takes effect at runtime. Referencing the variable after its
+// statement — or shadowing an enclosing live binding with a nested for
+// of the same name — is a positioned out-of-scope error, never silent. Int, string, bool, and nil literals need no binding.
 // Reserved words never reach this package (the parser rejects them).
 // Unknown future node types fail closed (rule unsupported-node)
 // instead of passing silently.
@@ -151,8 +152,10 @@ func (s *scope) checkExpr(expr parser.Expr) error {
 	return s.checkStmt(expr)
 }
 
-// checkFor binds Var only in Iter and Body. Shadowing a live outer
-// binding is a positioned out-of-scope error at the inner Var.
+// checkFor binds Var in Body only: Iter is checked first, against the
+// enclosing scope, because it evaluates before the binding takes
+// effect at runtime. Shadowing an outer live binding is a positioned
+// out-of-scope error at the inner Var.
 func (s *scope) checkFor(stmt *parser.ForStmt) error {
 	name := stmt.Var.Name
 	if s.bound[name] {
@@ -160,12 +163,12 @@ func (s *scope) checkFor(stmt *parser.ForStmt) error {
 			fmt.Sprintf("out of scope %q shadows an enclosing for binding", name),
 			stmt.Var.Span)
 	}
-	s.declared[name] = true
-	s.bound[name] = true
-	defer delete(s.bound, name)
 	if err := s.checkExpr(stmt.Iter); err != nil {
 		return err
 	}
+	s.declared[name] = true
+	s.bound[name] = true
+	defer delete(s.bound, name)
 	return s.checkStmt(stmt.Body)
 }
 

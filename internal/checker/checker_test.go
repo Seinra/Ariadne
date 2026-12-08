@@ -138,7 +138,7 @@ func TestCheckAcceptsWellScopedPrograms(t *testing.T) {
 		{name: "nil literal needs no binding", src: "nil"},
 		{name: "allowed callee with literal arg", src: "f(1)"},
 		{name: "iter var visible in body", src: "{ for x in 1 { x } }"},
-		{name: "iter var visible in iter", src: "{ for x in x { x } }"},
+		{name: "iter var visible in body only", src: "{ for x in 1 { x } }"},
 		{name: "sequential reuse after scope exit", src: "{ for x in 1 { x } for x in 2 { x } }"},
 		{name: "inner iter sees outer var", src: "{ for x in 1 { for y in x { y } } }"},
 		{name: "unary over bound var", src: "{ for x in 1 { !x } }"},
@@ -189,5 +189,20 @@ func TestCheckFirstFaultInSourceOrder(t *testing.T) {
 	}
 	if checkErr.Span != (lexer.Span{Start: 2, End: 3}) {
 		t.Fatalf("span = %+v, want {2 3}", checkErr.Span)
+	}
+}
+
+func TestCheckForIterCheckedBeforeBinding(t *testing.T) {
+	// R3-001: Iter evaluates before the binding takes effect, so a
+	// self-reference resolves against the enclosing scope.
+	checkErr := mustCheckError(t, "{ for x in x { x } }", nil)
+	if checkErr.Rule != checker.RuleUndefinedName {
+		t.Fatalf("rule = %q, want %q", checkErr.Rule, checker.RuleUndefinedName)
+	}
+	if checkErr.Span != (lexer.Span{Start: 11, End: 12}) {
+		t.Fatalf("span = %+v, want {11 12}", checkErr.Span)
+	}
+	if checkErr.Pos != (lexer.Pos{Offset: 11, Line: 1, Column: 12}) {
+		t.Fatalf("pos = %+v, want {11 1 12}", checkErr.Pos)
 	}
 }
