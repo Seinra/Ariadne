@@ -1,0 +1,54 @@
+---
+name: Feature slice
+description: One t-chain slice (code + tests + docs, CI green).
+title: "[slice]: "
+labels: ["status:triage"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What this slice delivers.
+    validations:
+      required: true
+  - type: textarea
+    id: specs
+    attributes:
+      label: Specs
+      description: S# rows from odd/tasks/ariadne-mvp.md covered by this slice.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: How done is verified (exact commands + expected results).
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which DSL surface this slice touches.
+      multiple: false
+      options:
+        - frontend
+        - checker
+        - runtime
+        - budget
+        - trace
+        - loop
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Priority
+      multiple: false
+      options:
+        - p0-critical
+        - p1-high
+        - p2-normal
+        - p3-low
+    validations:
+      required: true
