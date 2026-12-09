@@ -155,6 +155,47 @@ func (l *NilLit) stmtNode()            {}
 func (l *NilLit) exprNode()            {}
 func (l *NilLit) NodeSpan() lexer.Span { return l.Span }
 
+// ListLit is a list literal `[a, b]` (T11, S2): Elems evaluate
+// left to right; `[]` is the empty list. Trailing comma is
+// intentional (Go-like): `[x,]` parses exactly like `[x]`.
+type ListLit struct {
+	Elems []Expr
+	Span  lexer.Span
+}
+
+func (l *ListLit) stmtNode()            {}
+func (l *ListLit) exprNode()            {}
+func (l *ListLit) NodeSpan() lexer.Span { return l.Span }
+
+// DictLit is a dict literal `{"k": v}` (T11, S2): keys are
+// string literals only (Astrin str-keys precedent), values are any
+// Expr evaluated in source order (last duplicate key wins). `{}` in
+// expression position is the empty dict; `{}` in statement position
+// stays an empty Block (T1-T10 compat) — see parseStatement.
+type DictLit struct {
+	Keys   []*StringLit
+	Values []Expr
+	Span   lexer.Span
+}
+
+func (d *DictLit) stmtNode()            {}
+func (d *DictLit) exprNode()            {}
+func (d *DictLit) NodeSpan() lexer.Span { return d.Span }
+
+// IndexExpr is `base[index]` (T11, S2): strings/lists index by int
+// (byte offset for strings, negative rejected — no Python
+// semantics), dicts by string (missing key rejected), anything else
+// rejected. Chains left to right: `a[0][1]`, `f(x)[0]`.
+type IndexExpr struct {
+	Base  Expr
+	Index Expr
+	Span  lexer.Span
+}
+
+func (e *IndexExpr) stmtNode()            {}
+func (e *IndexExpr) exprNode()            {}
+func (e *IndexExpr) NodeSpan() lexer.Span { return e.Span }
+
 // BinaryExpr is `left op right` for the T3 operator set
 // (||, &&, ==, !=, <, <=, >, >=, +, -, *, /, %).
 type BinaryExpr struct {
@@ -337,6 +378,15 @@ func (p *parser) parseStatement() (Stmt, error) {
 	case lexer.For:
 		return p.parseFor()
 	case lexer.LBrace:
+		// `{` starts a Block — unless it opens a dict literal
+		// (T11): LBrace String Colon (or any key-token Colon, so
+		// non-string keys fail inside parseDictLit with the dict
+		// rule instead of a stray Block error). `{}` stays a Block
+		// (T1-T10 compat); `{}` as a value parses via parsePrimary
+		// in expression positions (call args, list elems, ...).
+		if p.isDictAhead() {
+			return p.parseExpr()
+		}
 		return p.parseBlock()
 	default:
 		return p.parseExpr()
@@ -483,19 +533,67 @@ func (p *parser) parseUnary() (Expr, error) {
 	return p.parsePostfix()
 }
 
+func (p *parser) isDictAhead() bool {
+	// Caller peeks LBrace at p.next. Dict iff token after `{` plus
+	// Colon: `{ "k" :` (and non-string `{1 :` for the dict-rule
+	// error). Needs two lookahead tokens; anything shorter is a Block.
+	if p.next+2 >= len(p.tokens) {
+		return false
+	}
+	if p.tokens[p.next+1].Kind == lexer.RBrace {
+		return false
+	}
+	return p.tokens[p.next+2].Kind == lexer.Colon
+}
+
+// isDictRestAhead reports whether the already-consumed `{` (tok in
+// parsePrimary) opens a dict literal: the key at the cursor plus a
+// Colon next. `{}` never reaches here (handled by the RBrace peek).
+func (p *parser) isDictRestAhead() bool {
+	if p.next+1 >= len(p.tokens) {
+		return false
+	}
+	return p.tokens[p.next+1].Kind == lexer.Colon
+}
+
 func (p *parser) parsePostfix() (Expr, error) {
-	primary, err := p.parsePrimary()
+	base, err := p.parsePrimary()
 	if err != nil {
 		return nil, err
 	}
-	if p.peek().Kind != lexer.LParen {
-		return primary, nil
+	// Calls and indexes chain left to right (T11): `f(x)[0]`,
+	// `a[0][1]`. A call still needs a plain Ident callee —
+	// `a[0](1)` fails closed like T3.
+	for {
+		switch p.peek().Kind {
+		case lexer.LParen:
+			ident, ok := base.(*Ident)
+			if !ok {
+				return nil, p.failAt(p.peek(), `unexpected token "(" (callee must be an identifier)`)
+			}
+			base, err = p.parseCallArgs(ident)
+			if err != nil {
+				return nil, err
+			}
+		case lexer.LBracket:
+			p.advance()
+			index, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if p.peek().Kind != lexer.RBracket {
+				return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q, got %s", "]", describe(p.peek())))
+			}
+			end := p.advance()
+			base = &IndexExpr{
+				Base:  base,
+				Index: index,
+				Span:  lexer.Span{Start: base.NodeSpan().Start, End: end.Span.End},
+			}
+		default:
+			return base, nil
+		}
 	}
-	ident, ok := primary.(*Ident)
-	if !ok {
-		return nil, p.failAt(p.peek(), `unexpected token "(" (callee must be an identifier)`)
-	}
-	return p.parseCallArgs(ident)
 }
 
 // parseCallArgs parses `(args)` after the callee name. A trailing comma
@@ -527,6 +625,84 @@ func (p *parser) parseCallArgs(fn *Ident) (Expr, error) {
 	return &CallExpr{Func: fn, Args: args, Span: lexer.Span{Start: fn.Span.Start, End: end.Span.End}}, nil
 }
 
+// parseListLit parses `[elems]` given the already-consumed `[` open
+// (T11). Elements are full Expr in source order; `[]` is empty; a
+// trailing comma is intentional (Go-like): `[x,]` parses exactly
+// like `[x]`.
+func (p *parser) parseListLit(open lexer.Token) (Expr, error) {
+	if p.peek().Kind == lexer.RBracket {
+		end := p.advance()
+		return &ListLit{Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
+	}
+	var elems []Expr
+	for {
+		elem, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		elems = append(elems, elem)
+		switch next := p.peek(); next.Kind {
+		case lexer.Comma:
+			p.advance()
+			if p.peek().Kind == lexer.RBracket {
+				end := p.advance()
+				return &ListLit{Elems: elems, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
+			}
+		case lexer.RBracket:
+			end := p.advance()
+			return &ListLit{Elems: elems, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
+		default:
+			return nil, p.failAt(next, fmt.Sprintf("expected %q or %q, got %s", ",", "]", describe(next)))
+		}
+	}
+}
+
+// parseDictLit parses `{"k": v}` given the already-consumed `{`
+// open (T11). Keys must be string literals (rule: dict); values are
+// full Expr in source order. `{}` is the empty dict; a trailing
+// comma is intentional: `{"a": 1,}` parses like `{"a": 1}`.
+func (p *parser) parseDictLit(open lexer.Token) (Expr, error) {
+	if p.peek().Kind == lexer.RBrace {
+		end := p.advance()
+		return &DictLit{Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
+	}
+	var keys []*StringLit
+	var values []Expr
+	for {
+		keyTok := p.peek()
+		if keyTok.Kind == lexer.Reserved {
+			return nil, p.failAt(keyTok, fmt.Sprintf("reserved word %q not allowed here, dict keys must be string literals (rule: dict)", keyTok.Lit))
+		}
+		if keyTok.Kind != lexer.String {
+			return nil, p.failAt(keyTok, fmt.Sprintf("dict keys must be string literals, got %s (rule: dict)", describe(keyTok)))
+		}
+		key := p.advance()
+		keys = append(keys, &StringLit{Value: key.Lit, Span: key.Span})
+		if p.peek().Kind != lexer.Colon {
+			return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q after dict key, got %s (rule: dict)", ":", describe(p.peek())))
+		}
+		p.advance()
+		val, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, val)
+		switch next := p.peek(); next.Kind {
+		case lexer.Comma:
+			p.advance()
+			if p.peek().Kind == lexer.RBrace {
+				end := p.advance()
+				return &DictLit{Keys: keys, Values: values, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
+			}
+		case lexer.RBrace:
+			end := p.advance()
+			return &DictLit{Keys: keys, Values: values, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
+		default:
+			return nil, p.failAt(next, fmt.Sprintf("expected %q or %q, got %s (rule: dict)", ",", "}", describe(next)))
+		}
+	}
+}
+
 func (p *parser) parsePrimary() (Expr, error) {
 	tok := p.advance()
 	if tok.Kind == lexer.Reserved {
@@ -545,6 +721,18 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return &BoolLit{Val: false, Span: tok.Span}, nil
 	case lexer.Nil:
 		return &NilLit{Span: tok.Span}, nil
+	case lexer.LBracket:
+		return p.parseListLit(tok)
+	case lexer.LBrace:
+		// `{` in expression position (T11): `{}` is the empty dict
+		// and `{k:` (Colon lookahead past the key) is a dict
+		// literal; anything else keeps the T3 shape —
+		// `expected expression, got "{"` at the brace — so
+		// `if { y }` still reads as a missing condition.
+		if p.peek().Kind == lexer.RBrace || p.isDictRestAhead() {
+			return p.parseDictLit(tok)
+		}
+		return nil, p.failAt(tok, fmt.Sprintf("expected expression, got %s", describe(tok)))
 	case lexer.LParen:
 		// Parenthesized expressions unwrap: the returned node is the
 		// inner expression, so its Span excludes the parens.

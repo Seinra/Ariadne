@@ -7,6 +7,10 @@
 // (rule unbound-callable, naming the tool; a nil allow permits every
 // callee — open by default, the host allowlist narrows it at
 // integration), and for-iteration variables used outside their defining statement (rule out-of-scope).
+// T11 nodes (ListLit, DictLit, IndexExpr) pass through with no new
+// rules: elements/values/index walk in source order with the same
+// scope, dict keys are string literals needing no binding; len/print
+// arity stays runtime-owned (T5 gap L19, vigente).
 // A for variable is bound only in its Body — the Iter is checked first,
 // against the enclosing scope, since it evaluates before the binding
 // takes effect at runtime. Referencing the variable after its
@@ -143,6 +147,30 @@ func (s *scope) checkNode(stmt parser.Stmt) error {
 		return s.checkExpr(node.Right)
 	case *parser.UnaryExpr:
 		return s.checkExpr(node.Operand)
+	case *parser.ListLit:
+		// T11 passthrough (S3): elements share the enclosing scope,
+		// checked left to right; no binding, no new rule.
+		for _, elem := range node.Elems {
+			if err := s.checkExpr(elem); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *parser.DictLit:
+		// T11 passthrough (S3): keys are string literals needing no
+		// binding; values share the enclosing scope in source order.
+		for _, val := range node.Values {
+			if err := s.checkExpr(val); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *parser.IndexExpr:
+		// T11 passthrough (S3): base then index, source order.
+		if err := s.checkExpr(node.Base); err != nil {
+			return err
+		}
+		return s.checkExpr(node.Index)
 	default:
 		// Fail closed: future AST nodes must opt into checking.
 		// Unreachable today (the switch is exhaustive); a new node

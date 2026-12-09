@@ -46,6 +46,12 @@ const (
 	// BindingOverhead adds to len(name) on every for-binding write
 	// to the bound map.
 	BindingOverhead = 16
+	// ListSlotBytes charges one List slot per element (T11 Q1):
+	// the container row, elements charge their own literals.
+	ListSlotBytes = 8
+	// DictEntryOverhead adds to len(key) on every dict entry (T11
+	// Q1): key bytes plus map-entry overhead, mirroring bindings.
+	DictEntryOverhead = 16
 )
 
 // Budget is the unified execution quota (S6). Steps counts AST nodes
