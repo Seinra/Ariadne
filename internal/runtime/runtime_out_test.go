@@ -42,7 +42,7 @@ func TestRunOutExactBoundaries(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			exact := len(tc.emission)
-			res, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: exact})
 			if err != nil {
 				t.Fatalf("Run(%q) with %d out bytes unexpected error: %v", tc.src, exact, err)
@@ -56,7 +56,7 @@ func TestRunOutExactBoundaries(t *testing.T) {
 			if res.Truncated {
 				t.Fatalf("Run(%q) truncated = true, want false for %d-byte emission", tc.src, exact)
 			}
-			_, err = runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
+			_, _, err = runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: exact - 1})
 			if ruleOf(err) != budget.RuleOutExceeded {
 				t.Fatalf("Run(%q) with %d out bytes rule = %q, want %q (err: %v)",
@@ -74,7 +74,7 @@ func TestRunOutExactBoundaries(t *testing.T) {
 
 func TestRunOutExceededNamesRuleLimitBytes(t *testing.T) {
 	// S4 shape: the refusal names the rule, the quota, and the bytes.
-	_, err := runtime.Run(context.Background(), mustParse(t, `"ab"`), allowAll,
+	_, _, err := runtime.Run(context.Background(), `"ab"`, mustParse(t, `"ab"`), allowAll,
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: 1})
 	if ruleOf(err) != budget.RuleOutExceeded {
 		t.Fatalf("rule = %q, want %q (err: %v)", ruleOf(err), budget.RuleOutExceeded, err)
@@ -91,7 +91,7 @@ func TestRunPrintGateAndArity(t *testing.T) {
 	// Open allow (nil, mirroring Check) runs print and renders the arg;
 	// denyAll rejects it at pre-flight with unbound-callable, like
 	// every other callee — no registry, the same hook gates print.
-	res, err := runtime.Run(context.Background(), mustParse(t, `print("x")`), nil,
+	res, _, err := runtime.Run(context.Background(), `print("x")`, mustParse(t, `print("x")`), nil,
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err != nil {
 		t.Fatalf("Run print with nil allow unexpected error: %v", err)
@@ -102,7 +102,7 @@ func TestRunPrintGateAndArity(t *testing.T) {
 	if res.Output != "xnil" {
 		t.Fatalf("Run print output = %q, want %q", res.Output, "xnil")
 	}
-	_, err = runtime.Run(context.Background(), mustParse(t, `print("x")`), denyAll,
+	_, _, err = runtime.Run(context.Background(), `print("x")`, mustParse(t, `print("x")`), denyAll,
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if ruleOf(err) != checker.RuleUnboundCallable {
 		t.Fatalf("denyAll print rule = %q, want %q (err: %v)",
@@ -111,7 +111,7 @@ func TestRunPrintGateAndArity(t *testing.T) {
 	// Arity is runtime-owned (checker carries no tables by T5 design):
 	// anything but exactly one argument fails closed as type-error.
 	for _, src := range []string{`print()`, `print("a", "b")`} {
-		_, err := runtime.Run(context.Background(), mustParse(t, src), allowAll,
+		_, _, err := runtime.Run(context.Background(), src, mustParse(t, src), allowAll,
 			budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 		if ruleOf(err) != runtime.RuleTypeError {
 			t.Fatalf("Run(%q) rule = %q, want %q (err: %v)",
@@ -128,7 +128,7 @@ func TestRunOutPrecedence(t *testing.T) {
 	// charge checks the context first.
 	cancelled, stop := context.WithCancel(context.Background())
 	stop()
-	_, err := runtime.Run(cancelled, mustParse(t, `"ab"`), allowAll,
+	_, _, err := runtime.Run(cancelled, `"ab"`, mustParse(t, `"ab"`), allowAll,
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: 0})
 	if ruleOf(err) != budget.RuleCancelled {
 		t.Fatalf("cancel+out blown rule = %q, want %q (err: %v)",
@@ -136,7 +136,7 @@ func TestRunOutPrecedence(t *testing.T) {
 	}
 	// Steps beats out: the IntLit step fails before emission is ever
 	// measured (Out is charged once, post-eval).
-	_, err = runtime.Run(context.Background(), mustParse(t, "1"), allowAll,
+	_, _, err = runtime.Run(context.Background(), "1", mustParse(t, "1"), allowAll,
 		budget.Budget{Steps: 1, Mem: ampleMem, Out: 0})
 	if ruleOf(err) != budget.RuleStepsExceeded {
 		t.Fatalf("steps+out blown rule = %q, want %q (err: %v)",
@@ -144,14 +144,14 @@ func TestRunOutPrecedence(t *testing.T) {
 	}
 	// Mem beats out: the IntLit alloc fails before emission is ever
 	// measured.
-	_, err = runtime.Run(context.Background(), mustParse(t, "1"), allowAll,
+	_, _, err = runtime.Run(context.Background(), "1", mustParse(t, "1"), allowAll,
 		budget.Budget{Steps: ampleSteps, Mem: 0, Out: 0})
 	if ruleOf(err) != budget.RuleMemExceeded {
 		t.Fatalf("mem+out blown rule = %q, want %q (err: %v)",
 			ruleOf(err), budget.RuleMemExceeded, err)
 	}
 	// Out alone: full eval succeeds, then the emission charge fails.
-	_, err = runtime.Run(context.Background(), mustParse(t, "1"), allowAll,
+	_, _, err = runtime.Run(context.Background(), "1", mustParse(t, "1"), allowAll,
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: 0})
 	if ruleOf(err) != budget.RuleOutExceeded {
 		t.Fatalf("out blown rule = %q, want %q (err: %v)",
@@ -175,7 +175,7 @@ func TestRunTijeraBoundaries(t *testing.T) {
 	// over truncates with the marker inside the cap and the flag set —
 	// mirroring Astrin router_test cap/cap+1.
 	full := strings.Repeat("a", runtime.TijeraLimit)
-	res, err := runtime.Run(context.Background(), mustParse(t, `"`+full+`"`), allowAll,
+	res, _, err := runtime.Run(context.Background(), `"`+full+`"`, mustParse(t, `"`+full+`"`), allowAll,
 		budget.Budget{Steps: ampleSteps, Mem: 1 << 20, Out: ampleOut})
 	if err != nil {
 		t.Fatalf("Run cap-size emission unexpected error: %v", err)
@@ -187,7 +187,7 @@ func TestRunTijeraBoundaries(t *testing.T) {
 		t.Fatal("cap-size emission was modified without truncating")
 	}
 	over := strings.Repeat("a", runtime.TijeraLimit+1)
-	res, err = runtime.Run(context.Background(), mustParse(t, `"`+over+`"`), allowAll,
+	res, _, err = runtime.Run(context.Background(), `"`+over+`"`, mustParse(t, `"`+over+`"`), allowAll,
 		budget.Budget{Steps: ampleSteps, Mem: 1 << 20, Out: ampleOut})
 	if err != nil {
 		t.Fatalf("Run cap+1 emission unexpected error: %v", err)
@@ -254,7 +254,7 @@ var outFuzzSeeds = []struct {
 func TestRunOutSeedsPinnedAsUnit(t *testing.T) {
 	for _, seed := range outFuzzSeeds {
 		t.Run(seed.name, func(t *testing.T) {
-			res, err := runtime.Run(context.Background(), mustParse(t, seed.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), allowAll,
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("seed %q unexpected error: %v", seed.name, err)
@@ -268,7 +268,7 @@ func TestRunOutSeedsPinnedAsUnit(t *testing.T) {
 			if !strings.HasSuffix(res.Output, "nil") {
 				t.Fatalf("seed %q output = %q, want final nil rendered last", seed.name, res.Output)
 			}
-			_, err = runtime.Run(context.Background(), mustParse(t, seed.src), allowAll,
+			_, _, err = runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), allowAll,
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: 0})
 			if ruleOf(err) != budget.RuleOutExceeded {
 				t.Fatalf("seed %q with Out:0 rule = %q, want %q (err: %v)",
@@ -296,8 +296,8 @@ func FuzzRunOut(f *testing.F) {
 			t.Skip("unparsable input")
 		}
 		limit := budget.Budget{Steps: 100000, Mem: 1 << 20, Out: 1 << 20}
-		first, firstErr := runtime.Run(context.Background(), prog, allowAll, limit)
-		second, secondErr := runtime.Run(context.Background(), prog, allowAll, limit)
+		first, _, firstErr := runtime.Run(context.Background(), src, prog, allowAll, limit)
+		second, _, secondErr := runtime.Run(context.Background(), src, prog, allowAll, limit)
 		if outResultKey(first, firstErr) != outResultKey(second, secondErr) {
 			t.Fatalf("non-deterministic run of %q: %q vs %q",
 				src, outResultKey(first, firstErr), outResultKey(second, secondErr))
@@ -309,7 +309,7 @@ func FuzzRunOut(f *testing.F) {
 		}
 		// Tiny Out must stay typed too: out-exceeded or a prior typed
 		// refusal, never a panic or a raw error.
-		_, tinyErr := runtime.Run(context.Background(), prog, allowAll,
+		_, _, tinyErr := runtime.Run(context.Background(), src, prog, allowAll,
 			budget.Budget{Steps: 100000, Mem: 1 << 20, Out: 0})
 		if tinyErr != nil && ruleOf(tinyErr) == "" {
 			t.Fatalf("untyped error under Out:0 for %q: %T %v", src, tinyErr, tinyErr)
