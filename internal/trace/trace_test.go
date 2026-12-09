@@ -11,7 +11,7 @@ import (
 // the receipt cites travels in the Trace, Wall excluded by
 // construction (no Wall field exists to record).
 func TestEmitStoresFields(t *testing.T) {
-	tr := Emit("1", 2, 8, 1, "1", false, "ok")
+	tr := Emit(EmitParams{Src: "1", Steps: 2, Mem: 8, Out: 1, Output: "1", Truncated: false, Outcome: OutcomeOK})
 	if tr.SourceLen != 1 {
 		t.Fatalf("SourceLen = %d, want 1", tr.SourceLen)
 	}
@@ -24,7 +24,7 @@ func TestEmitStoresFields(t *testing.T) {
 	if tr.Output != "1" || tr.Truncated {
 		t.Fatalf("output = %q truncated=%v, want \"1\" false", tr.Output, tr.Truncated)
 	}
-	if tr.Outcome != "ok" {
+	if tr.Outcome != OutcomeOK {
 		t.Fatalf("Outcome = %q, want ok", tr.Outcome)
 	}
 	if tr.Version != ary.LangVersion {
@@ -39,20 +39,20 @@ func TestEmitStoresFields(t *testing.T) {
 // input: flipping any field must change the ID, so a receipt citing
 // an ID cites this exact execution.
 func TestIDBindsEveryField(t *testing.T) {
-	base := Emit("1", 2, 8, 1, "1", false, "ok")
+	base := Emit(EmitParams{Src: "1", Steps: 2, Mem: 8, Out: 1, Output: "1", Truncated: false, Outcome: OutcomeOK})
 	cases := []struct {
 		name string
 		flip Trace
 	}{
-		{"source", Emit("2", 2, 8, 1, "1", false, "ok")},
-		{"steps", Emit("1", 3, 8, 1, "1", false, "ok")},
-		{"mem", Emit("1", 2, 9, 1, "1", false, "ok")},
-		{"out", Emit("1", 2, 8, 2, "1", false, "ok")},
-		{"output", Emit("1", 2, 8, 1, "2", false, "ok")},
-		{"truncated", Emit("1", 2, 8, 1, "1", true, "ok")},
-		{"outcome", Emit("1", 2, 8, 1, "1", false, "undefined-name")},
+		{"source", Emit(EmitParams{Src: "2", Steps: 2, Mem: 8, Out: 1, Output: "1", Truncated: false, Outcome: OutcomeOK})},
+		{"steps", Emit(EmitParams{Src: "1", Steps: 3, Mem: 8, Out: 1, Output: "1", Truncated: false, Outcome: OutcomeOK})},
+		{"mem", Emit(EmitParams{Src: "1", Steps: 2, Mem: 9, Out: 1, Output: "1", Truncated: false, Outcome: OutcomeOK})},
+		{"out", Emit(EmitParams{Src: "1", Steps: 2, Mem: 8, Out: 2, Output: "1", Truncated: false, Outcome: OutcomeOK})},
+		{"output", Emit(EmitParams{Src: "1", Steps: 2, Mem: 8, Out: 1, Output: "2", Truncated: false, Outcome: OutcomeOK})},
+		{"truncated", Emit(EmitParams{Src: "1", Steps: 2, Mem: 8, Out: 1, Output: "1", Truncated: true, Outcome: OutcomeOK})},
+		{"outcome", Emit(EmitParams{Src: "1", Steps: 2, Mem: 8, Out: 1, Output: "1", Truncated: false, Outcome: "undefined-name"})},
 		{"version", func() Trace { t := base; t.Version = "9.9.9"; return t }()},
-		{"sourcelen", Emit("22", 2, 8, 1, "1", false, "ok")},
+		{"sourcelen", Emit(EmitParams{Src: "22", Steps: 2, Mem: 8, Out: 1, Output: "1", Truncated: false, Outcome: OutcomeOK})},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,7 +72,7 @@ func TestIDBindsEveryField(t *testing.T) {
 // pinning. Any encoding change breaks loudly here instead of
 // silently forking receipt verification.
 func TestGoldenID(t *testing.T) {
-	tr := Emit("1", 2, 8, 1, "1", false, "ok")
+	tr := Emit(EmitParams{Src: "1", Steps: 2, Mem: 8, Out: 1, Output: "1", Truncated: false, Outcome: OutcomeOK})
 	const want = "11e7991be28efc2482b57352e93f8ba7347ab4fd3354b283122df9c059962ff1"
 	if tr.ID() != want {
 		t.Fatalf("ID = %q, want golden %q", tr.ID(), want)

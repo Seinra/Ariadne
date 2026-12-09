@@ -57,11 +57,18 @@ func TestTrackerOutZeroBytesSucceeds(t *testing.T) {
 }
 
 func TestTrackerOutNegativeFailsClosed(t *testing.T) {
-	// A negative charge is a caller bug: refuse, never credit.
+	// A negative charge is a caller bug: refuse, never credit. The
+	// refusal names the caller bug, never exhaustion.
 	tracker := budget.New(budget.Budget{Steps: 10, Mem: 1024, Out: 1024})
 	failErr := mustBudgetError(t, tracker.AddOut(context.Background(), testSpan(), -1))
 	if failErr.Rule != budget.RuleOutExceeded {
 		t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleOutExceeded)
+	}
+	if !strings.Contains(failErr.Msg, "caller bug") {
+		t.Fatalf("msg %q does not name the caller bug", failErr.Msg)
+	}
+	if strings.Contains(failErr.Msg, "exhausted") {
+		t.Fatalf("msg %q must not read as exhaustion", failErr.Msg)
 	}
 }
 

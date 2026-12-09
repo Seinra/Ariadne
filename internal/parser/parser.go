@@ -533,6 +533,16 @@ func (p *parser) parseUnary() (Expr, error) {
 	return p.parsePostfix()
 }
 
+// colonAt reports whether the token `offset` positions past the cursor
+// is a Colon. Both dict-lookahead helpers share this single test —
+// the words around it differ by call site, the Colon rule does not.
+func (p *parser) colonAt(offset int) bool {
+	if p.next+offset >= len(p.tokens) {
+		return false
+	}
+	return p.tokens[p.next+offset].Kind == lexer.Colon
+}
+
 func (p *parser) isDictAhead() bool {
 	// Caller peeks LBrace at p.next. Dict iff token after `{` plus
 	// Colon: `{ "k" :` (and non-string `{1 :` for the dict-rule
@@ -543,17 +553,14 @@ func (p *parser) isDictAhead() bool {
 	if p.tokens[p.next+1].Kind == lexer.RBrace {
 		return false
 	}
-	return p.tokens[p.next+2].Kind == lexer.Colon
+	return p.colonAt(2)
 }
 
 // isDictRestAhead reports whether the already-consumed `{` (tok in
 // parsePrimary) opens a dict literal: the key at the cursor plus a
 // Colon next. `{}` never reaches here (handled by the RBrace peek).
 func (p *parser) isDictRestAhead() bool {
-	if p.next+1 >= len(p.tokens) {
-		return false
-	}
-	return p.tokens[p.next+1].Kind == lexer.Colon
+	return p.colonAt(1)
 }
 
 func (p *parser) parsePostfix() (Expr, error) {

@@ -3,6 +3,7 @@ package runtime_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,18 @@ func ruleOf(err error) string {
 		return runErr.Rule
 	}
 	return ""
+}
+
+// resultKey folds a Run outcome into one comparable string for the
+// determinism probes (mem + out fuzz share it): errors reduce to
+// their message; clean runs compare value, output, and truncation
+// flag — same value with different output is non-deterministic by
+// definition (T9 reason: Result now carries the bounded emission).
+func resultKey(res runtime.Result, err error) string {
+	if err != nil {
+		return "err:" + err.Error()
+	}
+	return fmt.Sprintf("val:%T:%#v|out:%q|trunc:%v", res.Value, res.Value, res.Output, res.Truncated)
 }
 
 func TestRunEvalCorrect(t *testing.T) {

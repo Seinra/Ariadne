@@ -2,7 +2,6 @@ package runtime_test
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -278,13 +277,6 @@ func TestRunOutSeedsPinnedAsUnit(t *testing.T) {
 	}
 }
 
-func outResultKey(res runtime.Result, err error) string {
-	if err != nil {
-		return "err:" + err.Error()
-	}
-	return fmt.Sprintf("val:%T:%#v|out:%q|trunc:%v", res.Value, res.Value, res.Output, res.Truncated)
-}
-
 func FuzzRunOut(f *testing.F) {
 	for _, seed := range outFuzzSeeds {
 		f.Add(seed.src)
@@ -298,9 +290,9 @@ func FuzzRunOut(f *testing.F) {
 		limit := budget.Budget{Steps: 100000, Mem: 1 << 20, Out: 1 << 20}
 		first, _, firstErr := runtime.Run(context.Background(), src, prog, allowAll, limit)
 		second, _, secondErr := runtime.Run(context.Background(), src, prog, allowAll, limit)
-		if outResultKey(first, firstErr) != outResultKey(second, secondErr) {
+		if resultKey(first, firstErr) != resultKey(second, secondErr) {
 			t.Fatalf("non-deterministic run of %q: %q vs %q",
-				src, outResultKey(first, firstErr), outResultKey(second, secondErr))
+				src, resultKey(first, firstErr), resultKey(second, secondErr))
 		}
 		for _, runErr := range []error{firstErr, secondErr} {
 			if runErr != nil && ruleOf(runErr) == "" {
