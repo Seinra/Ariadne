@@ -38,6 +38,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -93,6 +95,14 @@ func fail(rule, msg string, span lexer.Span) *Error {
 // post-MVP and is untouched here.
 const printBuiltin = "print"
 
+// lenBuiltin is the second and last builtin (T11, S2): len(x) yields
+// the element count of a list, the byte length of a string, or the
+// key count of a dict. Like print it is one name gated by the same
+// allow hook (deny → unbound-callable) with arity/type owned by the
+// runtime (gap L19, vigente): exactly 1 argument, anything else is a
+// positioned type-error naming len. No registry, no comprehensions.
+const lenBuiltin = "len"
+
 // TijeraLimit caps any Run emission (16 KiB, bytes). Verbatim Astrin
 // piso (internal/weave/router.go:13): the same bound the direct path carries,
 // so Ariadne output never exceeds what Astrin can quote.
@@ -135,6 +145,10 @@ type Result struct {
 
 // renderValue renders a value to its canonical output form: ints as
 // decimal, bools as true/false, nil as nil, strings raw (no quotes).
+// T11 compounds (S2): lists render space-joined in order (`[1 2]`,
+// `[]` empty); dicts render `{"k": v}` pairs joined with ", "
+// with keys sorted (determinism) and quoted via strconv.Quote
+// (`{}` empty, `{"a": 1}` single). Nested values recurse.
 func renderValue(value Value) string {
 	switch typed := value.(type) {
 	case Int:
@@ -148,12 +162,32 @@ func renderValue(value Value) string {
 		return "nil"
 	case String:
 		return string(typed)
+	case List:
+		parts := make([]string, len(typed))
+		for idx, elem := range typed {
+			parts[idx] = renderValue(elem)
+		}
+		return "[" + strings.Join(parts, " ") + "]"
+	case Dict:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, key := range keys {
+			parts = append(parts, strconv.Quote(key)+": "+renderValue(typed[key]))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
 	default:
 		return "unknown"
 	}
 }
 
-// Value is a T7 runtime value: Int, String, Bool, or Nil.
+// Value is a runtime value: Int, String, Bool, Nil (T7) plus List
+// and Dict (T11, S2). Compounds are immutable by construction — the
+// language has no mutation, literals build fresh trees — so cycles
+// are impossible and == is deterministic.
 type Value interface {
 	valueNode()
 }
@@ -178,7 +212,19 @@ type Nil struct{}
 
 func (Nil) valueNode() {}
 
-// typeName reports the T7 type of a value for diagnostics.
+// List is an ordered value sequence (T11, S2).
+type List []Value
+
+func (List) valueNode() {}
+
+// Dict maps string keys to values (T11, S2; Astrin str-keys
+// precedent: keys are strings only).
+type Dict map[string]Value
+
+func (Dict) valueNode() {}
+
+// typeName reports the runtime type of a value for diagnostics
+// (T7 scalars plus T11 List/Dict).
 func typeName(value Value) string {
 	switch value.(type) {
 	case Int:
@@ -189,6 +235,10 @@ func typeName(value Value) string {
 		return "bool"
 	case Nil:
 		return "nil"
+	case List:
+		return "list"
+	case Dict:
+		return "dict"
 	default:
 		return "unknown"
 	}
@@ -207,10 +257,13 @@ type machine struct {
 	prints  []string
 }
 
-// memCostOf returns the fixed T8 charge for entering node: the value
+// memCostOf returns the fixed charge for entering node: the value
 // bytes a leaf materializes, or one frame per Block level. Interior
 // nodes cost 0 here — their allocations (concat results, for-bindings)
-// charge at their creation point, after their own Step.
+// charge at their creation point, after their own Step. T11 rows
+// (Q1): one ListSlotBytes slot per list element; per dict entry the
+// decoded key bytes plus DictEntryOverhead. Index/len reuse values
+// and charge nothing beyond their own Step.
 func memCostOf(node parser.Stmt) int64 {
 	switch typed := node.(type) {
 	case *parser.Block:
@@ -223,6 +276,14 @@ func memCostOf(node parser.Stmt) int64 {
 		return 0
 	case *parser.StringLit:
 		return decodedLen(typed.Value)
+	case *parser.ListLit:
+		return int64(len(typed.Elems)) * budget.ListSlotBytes
+	case *parser.DictLit:
+		var total int64
+		for _, key := range typed.Keys {
+			total += decodedLen(key.Value) + budget.DictEntryOverhead
+		}
+		return total
 	default:
 		return 0
 	}
@@ -386,6 +447,12 @@ func (state *machine) evalNode(node parser.Stmt) (Value, error) {
 		return state.evalBinary(typed)
 	case *parser.UnaryExpr:
 		return state.evalUnary(typed)
+	case *parser.ListLit:
+		return state.evalList(typed)
+	case *parser.DictLit:
+		return state.evalDict(typed)
+	case *parser.IndexExpr:
+		return state.evalIndex(typed)
 	default:
 		// Fail closed: future AST nodes must opt into evaluation.
 		// Unreachable today — the switch is exhaustive over the T7
@@ -466,11 +533,15 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 
 // evalCall gates the callee through allow (nil opens all, mirroring
 // Check), then dispatches: print evaluates its single arg and appends
-// the render to the sink, yielding nil; any other allowed call
+// the render to the sink, yielding nil; len evaluates its single arg
+// and yields the count (list elements, string bytes, dict keys)
+// without Mem charge (index/len reuse values); any other allowed call
 // evaluates its args left to right for their steps and yields nil.
-// T9 has no host-function registry, so non-print calls prove gating,
-// not effects. The gate duplicates the pre-flight by design — eval
-// never trusts the caller to have checked.
+// T11 keeps T9's shape — two named builtins, still no host-function
+// registry (S5 post-MVP). Arity and operand types are runtime-owned
+// (gap L19, vigente): anything but exactly 1 fitting argument fails
+// closed as type-error naming the builtin. The gate duplicates the
+// pre-flight by design — eval never trusts the caller to have checked.
 func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 	name := call.Func.Name
 	if state.allow != nil && !state.allow(name) {
@@ -490,6 +561,29 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 		}
 		state.prints = append(state.prints, renderValue(rendered))
 		return Nil{}, nil
+	}
+	if name == lenBuiltin {
+		if len(call.Args) != 1 {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("len needs exactly 1 argument, got %d (rule: %s)", len(call.Args), RuleTypeError),
+				call.Span)
+		}
+		operand, err := state.evalNode(call.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		switch sized := operand.(type) {
+		case List:
+			return Int(len(sized)), nil
+		case String:
+			return Int(len(string(sized))), nil
+		case Dict:
+			return Int(len(sized)), nil
+		default:
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("len needs a list, string or dict, got %s (rule: %s)", typeName(operand), RuleTypeError),
+				call.Span)
+		}
 	}
 	for _, arg := range call.Args {
 		if _, err := state.evalNode(arg); err != nil {
@@ -552,6 +646,123 @@ func (state *machine) evalString(lit *parser.StringLit) (Value, error) {
 		}
 	}
 	return String(decoded), nil
+}
+
+// evalList builds a list literal left to right (T11, S2): the
+// container bytes were pre-charged by memCostOf (one slot per
+// element), each element charges its own literal through evalNode.
+// The result aliases nothing — a fresh immutable tree.
+func (state *machine) evalList(lit *parser.ListLit) (Value, error) {
+	elems := make(List, 0, len(lit.Elems))
+	for _, elem := range lit.Elems {
+		value, err := state.evalNode(elem)
+		if err != nil {
+			return nil, err
+		}
+		elems = append(elems, value)
+	}
+	return elems, nil
+}
+
+// evalDict builds a dict literal in source order (T11, S2): keys
+// decode inline with no extra charge (their bytes plus overhead were
+// pre-charged by memCostOf), values evaluate left to right through
+// evalNode. A duplicate key keeps the last value.
+func (state *machine) evalDict(lit *parser.DictLit) (Value, error) {
+	dict := make(Dict, len(lit.Keys))
+	for idx, key := range lit.Keys {
+		decoded, err := state.evalString(key)
+		if err != nil {
+			return nil, err
+		}
+		name, ok := decoded.(String)
+		if !ok {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("dict key must decode to string (rule: %s)", RuleTypeError),
+				key.Span)
+		}
+		value, err := state.evalNode(lit.Values[idx])
+		if err != nil {
+			return nil, err
+		}
+		dict[string(name)] = value
+	}
+	return dict, nil
+}
+
+// evalIndex applies `base[index]` (T11, S2): lists and strings index
+// by int (byte offset for strings — negative or past-the-end is a
+// positioned type-error, no Python semantics), dicts by string
+// (non-string key or absent key is a positioned type-error), and any
+// other base is a positioned type-error naming the base type.
+// Results reuse the stored value: no Mem charge beyond the nodes'
+// own Steps.
+func (state *machine) evalIndex(expr *parser.IndexExpr) (Value, error) {
+	base, err := state.evalNode(expr.Base)
+	if err != nil {
+		return nil, err
+	}
+	index, err := state.evalNode(expr.Index)
+	if err != nil {
+		return nil, err
+	}
+	switch typed := base.(type) {
+	case List:
+		position, ok := index.(Int)
+		if !ok {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("list index must be int, got %s (rule: %s)", typeName(index), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		if position < 0 {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("negative list index %d (rule: %s)", int64(position), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		if int64(position) >= int64(len(typed)) {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("list index %d out of range (len %d) (rule: %s)", int64(position), len(typed), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		return typed[position], nil
+	case String:
+		position, ok := index.(Int)
+		if !ok {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("string index must be int, got %s (rule: %s)", typeName(index), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		raw := string(typed)
+		if position < 0 {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("negative string index %d (rule: %s)", int64(position), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		if int64(position) >= int64(len(raw)) {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("string index %d out of range (len %d) (rule: %s)", int64(position), len(raw), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		return String(raw[position : position+1]), nil
+	case Dict:
+		key, ok := index.(String)
+		if !ok {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("dict index must be string, got %s (rule: %s)", typeName(index), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		value, ok := typed[string(key)]
+		if !ok {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("missing dict key %q (rule: %s)", string(key), RuleTypeError),
+				expr.Index.NodeSpan())
+		}
+		return value, nil
+	default:
+		return nil, fail(RuleTypeError,
+			fmt.Sprintf("not indexable: %s (rule: %s)", typeName(base), RuleTypeError),
+			expr.Base.NodeSpan())
+	}
 }
 
 func (state *machine) evalBinary(expr *parser.BinaryExpr) (Value, error) {
@@ -710,8 +921,10 @@ func (state *machine) evalUnary(expr *parser.UnaryExpr) (Value, error) {
 	}
 }
 
-// valuesEqual compares T7 values: same-kind scalars by value, nil by
-// identity of kind, and cross-kind pairs as unequal (so != holds).
+// valuesEqual compares values: same-kind scalars by value, nil by
+// kind, and compounds deeply by value (T11, S2). Lists and dicts are
+// immutable trees — no cycles possible — so reflect.DeepEqual is
+// deterministic. Cross-kind pairs are unequal (so != holds).
 func valuesEqual(left, right Value) bool {
 	switch first := left.(type) {
 	case Int:
@@ -726,6 +939,12 @@ func valuesEqual(left, right Value) bool {
 	case Nil:
 		_, ok := right.(Nil)
 		return ok
+	case List:
+		second, ok := right.(List)
+		return ok && reflect.DeepEqual([]Value(first), []Value(second))
+	case Dict:
+		second, ok := right.(Dict)
+		return ok && reflect.DeepEqual(map[string]Value(first), map[string]Value(second))
 	default:
 		return false
 	}
