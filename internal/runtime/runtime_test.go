@@ -17,6 +17,10 @@ import (
 // quota; exact quotas live in TestRunStepsExactBoundary.
 const ampleSteps = 10000
 
+// ampleMem lives in runtime_mem_test.go (same package): this file's
+// T8 call-sites need both test files to compile. Kept there because
+// it documents the mem-quota premise next to the mem boundaries.
+
 func allowAll(string) bool { return true }
 
 func denyAll(string) bool { return false }
@@ -98,7 +102,7 @@ func TestRunEvalCorrect(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps})
+			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
 			}
@@ -122,7 +126,7 @@ func TestRunShortCircuitSkipsRHS(t *testing.T) {
 		{name: "and-false-skips", src: "false && f()", want: runtime.Bool(false)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: 3})
+			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: 3, Mem: ampleMem})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
 			}
@@ -156,14 +160,14 @@ func TestRunStepsExactBoundary(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps})
+			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps, Mem: ampleMem})
 			if err != nil {
 				t.Fatalf("Run(%q) with %d steps unexpected error: %v", tc.src, tc.exactSteps, err)
 			}
 			if got != tc.want {
 				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, got, tc.want)
 			}
-			_, err = runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps - 1})
+			_, err = runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps - 1, Mem: ampleMem})
 			if ruleOf(err) != budget.RuleStepsExceeded {
 				t.Fatalf("Run(%q) with %d steps rule = %q, want %q (err: %v)",
 					tc.src, tc.exactSteps-1, ruleOf(err), budget.RuleStepsExceeded, err)
@@ -201,7 +205,7 @@ func TestRunFailClosed(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps})
+			_, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
 			if err == nil {
 				t.Fatalf("Run(%q) = nil error, want rule %q", tc.src, tc.wantRule)
 			}
@@ -234,7 +238,7 @@ func TestRunWallCancelled(t *testing.T) {
 		{name: "deadline-exceeded", ctx: expired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runtime.Run(tc.ctx, mustParse(t, "1"), allowAll, budget.Budget{Steps: ampleSteps})
+			_, err := runtime.Run(tc.ctx, mustParse(t, "1"), allowAll, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
 			if ruleOf(err) != budget.RuleCancelled {
 				t.Fatalf("Run with %s context rule = %q, want %q (err: %v)",
 					tc.name, ruleOf(err), budget.RuleCancelled, err)
@@ -271,7 +275,7 @@ func TestRunStringEscapesDecoded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
-				budget.Budget{Steps: ampleSteps})
+				budget.Budget{Steps: ampleSteps, Mem: ampleMem})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
 			}
@@ -284,7 +288,7 @@ func TestRunStringEscapesDecoded(t *testing.T) {
 
 func TestRunNilProgramYieldsNil(t *testing.T) {
 	// R3-002: documented nil-yields-nil boundary pinned (no steps charged).
-	got, err := runtime.Run(context.Background(), nil, allowAll, budget.Budget{Steps: ampleSteps})
+	got, err := runtime.Run(context.Background(), nil, allowAll, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
 	if err != nil {
 		t.Fatalf("Run(nil) unexpected error: %v", err)
 	}
