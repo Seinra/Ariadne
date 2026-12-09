@@ -206,3 +206,169 @@ func TestCheckForIterCheckedBeforeBinding(t *testing.T) {
 		t.Fatalf("pos = %+v, want {11 1 12}", checkErr.Pos)
 	}
 }
+
+func TestCheckMultiLineOffsetMatrix(t *testing.T) {
+	// S3 hostile newlines: Span/Offset stay byte-exact while Pos
+	// projects Line 1 (single-line projection, T10 follow-up).
+	tests := []struct {
+		name      string
+		src       string
+		wantStart int
+	}{
+		{name: "crlf pair keeps trailing offset exact", src: "{\r\nfor x in 1 { x }\r\nx }", wantStart: 21},
+		{name: "lf with tab before trailing use", src: "{\nfor x in 1 { x }\n\tx }", wantStart: 20},
+		{name: "tabs on both lines shift trailing use", src: "{\n\tfor x in 1 { x }\n\t\tx }", wantStart: 22},
+		{name: "leading spaces shift trailing use", src: "{  \n  for x in 1 { x }\n  x }", wantStart: 25},
+		{name: "lone cr keeps trailing offset exact", src: "{\rfor x in 1 { x }\rx }", wantStart: 19},
+	}
+	if len(tests) == 0 {
+		t.Fatal("multi-line matrix is empty")
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			checkErr := mustCheckError(t, tc.src, nil)
+			if checkErr.Rule != checker.RuleOutOfScope {
+				t.Fatalf("rule = %q, want %q", checkErr.Rule, checker.RuleOutOfScope)
+			}
+			wantSpan := lexer.Span{Start: tc.wantStart, End: tc.wantStart + 1}
+			if checkErr.Span != wantSpan {
+				t.Fatalf("span = %+v, want %+v", checkErr.Span, wantSpan)
+			}
+			if checkErr.Pos.Offset != tc.wantStart {
+				t.Fatalf("offset = %d, want %d", checkErr.Pos.Offset, tc.wantStart)
+			}
+			if checkErr.Pos.Offset != checkErr.Span.Start {
+				t.Fatalf("offset %d != span start %d", checkErr.Pos.Offset, checkErr.Span.Start)
+			}
+			wantPos := lexer.Pos{Offset: tc.wantStart, Line: 1, Column: tc.wantStart + 1}
+			if checkErr.Pos != wantPos {
+				t.Fatalf("pos = %+v, want %+v (Line 1 is the known projection)", checkErr.Pos, wantPos)
+			}
+		})
+	}
+}
+
+func TestCheckForNestingRejects(t *testing.T) {
+	tests := []struct {
+		name      string
+		src       string
+		wantRule  string
+		wantStart int
+	}{
+		{name: "depth three shadows live outer", src: "{ for a in 1 { for b in 2 { for a in 3 { a } } } }", wantRule: checker.RuleOutOfScope, wantStart: 32},
+		{name: "middle iter sees outer then inner shadows", src: "{ for x in 1 { for y in x { for x in 2 { x } } } }", wantRule: checker.RuleOutOfScope, wantStart: 32},
+		{name: "use after scope exit is out of scope", src: "{ for x in 1 { x } for y in x { y } }", wantRule: checker.RuleOutOfScope, wantStart: 28},
+	}
+	if len(tests) == 0 {
+		t.Fatal("nesting reject matrix is empty")
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			checkErr := mustCheckError(t, tc.src, nil)
+			if checkErr.Rule != tc.wantRule {
+				t.Fatalf("rule = %q, want %q", checkErr.Rule, tc.wantRule)
+			}
+			wantSpan := lexer.Span{Start: tc.wantStart, End: tc.wantStart + 1}
+			if checkErr.Span != wantSpan {
+				t.Fatalf("span = %+v, want %+v", checkErr.Span, wantSpan)
+			}
+			wantPos := lexer.Pos{Offset: tc.wantStart, Line: 1, Column: tc.wantStart + 1}
+			if checkErr.Pos != wantPos {
+				t.Fatalf("pos = %+v, want %+v", checkErr.Pos, wantPos)
+			}
+		})
+	}
+}
+
+func TestCheckForNestingAccepts(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+	}{
+		{name: "chain of three sees outer iters", src: "{ for a in 1 { for b in a { for c in b { c } } } }"},
+		{name: "sibling reuse after exit inside live outer", src: "{ for x in 1 { for y in 2 { y } for y in 3 { y } } }"},
+		{name: "inner body still sees outer binding", src: "{ for x in 1 { for y in x { x } } }"},
+	}
+	if len(tests) == 0 {
+		t.Fatal("nesting accept matrix is empty")
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := mustParse(t, tc.src)
+			if err := checker.Check(prog, nil); err != nil {
+				t.Fatalf("Check(%q) = %v, want nil", tc.src, err)
+			}
+		})
+	}
+}
+
+func TestCheckFirstFaultOrderMatrix(t *testing.T) {
+	tests := []struct {
+		name      string
+		src       string
+		allow     func(string) bool
+		wantRule  string
+		wantStart int
+	}{
+		{name: "if cond before then branch", src: "if y { z }", allow: nil, wantRule: checker.RuleUndefinedName, wantStart: 3},
+		{name: "if then before else with bound cond", src: "{ for a in 1 { if a { y } else { z } } }", allow: nil, wantRule: checker.RuleUndefinedName, wantStart: 22},
+		{name: "binary left before right", src: "y + z", allow: nil, wantRule: checker.RuleUndefinedName, wantStart: 0},
+		{name: "for iter before body", src: "{ for x in y { z } }", allow: nil, wantRule: checker.RuleUndefinedName, wantStart: 11},
+		{name: "call first arg before second", src: "f(y, z)", allow: allowAll, wantRule: checker.RuleUndefinedName, wantStart: 2},
+		{name: "callee before args with two args", src: "f(y, z)", allow: denyAll, wantRule: checker.RuleUnboundCallable, wantStart: 0},
+	}
+	if len(tests) == 0 {
+		t.Fatal("first-fault matrix is empty")
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			checkErr := mustCheckError(t, tc.src, tc.allow)
+			if checkErr.Rule != tc.wantRule {
+				t.Fatalf("rule = %q, want %q", checkErr.Rule, tc.wantRule)
+			}
+			wantSpan := lexer.Span{Start: tc.wantStart, End: tc.wantStart + 1}
+			if checkErr.Span != wantSpan {
+				t.Fatalf("span = %+v, want %+v", checkErr.Span, wantSpan)
+			}
+			wantPos := lexer.Pos{Offset: tc.wantStart, Line: 1, Column: tc.wantStart + 1}
+			if checkErr.Pos != wantPos {
+				t.Fatalf("pos = %+v, want %+v", checkErr.Pos, wantPos)
+			}
+		})
+	}
+}
+
+func TestCheckReservedRejectedByParser(t *testing.T) {
+	// Reserved words never reach the checker: the parser rejects them
+	// first with a positioned word-specific error (S3).
+	tests := []struct {
+		name     string
+		src      string
+		wantWord string
+	}{
+		{name: "top level for rejected", src: "for x in 1 { x }", wantWord: "for"},
+		{name: "load call rejected", src: "load(1)", wantWord: "load"},
+		{name: "def bare rejected", src: "def", wantWord: "def"},
+		{name: "spawn bare rejected", src: "spawn", wantWord: "spawn"},
+		{name: "for binding reserved rejected", src: "{ for load in 1 { 1 } }", wantWord: "load"},
+		{name: "reserved in binary rejected", src: "1 + spawn", wantWord: "spawn"},
+	}
+	if len(tests) == 0 {
+		t.Fatal("reserved matrix is empty")
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parser.Parse(tc.src)
+			if err == nil {
+				t.Fatalf("Parse(%q) = nil, want reserved rejection", tc.src)
+			}
+			var parseErr *parser.Error
+			if !errors.As(err, &parseErr) {
+				t.Fatalf("Parse(%q) error type = %T, want *parser.Error", tc.src, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantWord) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), tc.wantWord)
+			}
+		})
+	}
+}
