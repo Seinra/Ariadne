@@ -35,6 +35,13 @@ const (
 // charges these deterministic values — never runtime.MemStats — so
 // the same program under the same Budget breaches at the same node.
 const (
+	// Memory unit table (charged exactly, never sampled): one int64
+	// is 8 bytes, one bool is 1, a block frame reserves 32, and map
+	// entries cost key bytes plus 16 overhead — the mirror width of
+	// a runtime value slot. Estimates, not measurements: the quota
+	// needs deterministic charges (same program, same budget, same
+	// breach node), so every Alloc site charges from this table and
+	// runtime.MemStats is never consulted.
 	// IntBytes charges one Int value (8 bytes, int64). BoolBytes
 	// charges one Bool value (1 byte). Nil costs 0: a zero charge
 	// never breaches, even on an exhausted quota.
@@ -46,8 +53,15 @@ const (
 	// BindingOverhead adds to len(name) on every for-binding write
 	// to the bound map.
 	BindingOverhead = 16
-	// ListSlotBytes charges one List slot per element (T11 Q1):
-	// the container row, elements charge their own literals.
+	// Memory unit table (charged exactly, never sampled): one int64
+	// is 8 bytes, one bool is 1, a block frame reserves 32, and map
+	// entries cost key bytes plus 16 overhead — the mirror width of
+	// a runtime value slot. Estimates, not measurements: the quota
+	// needs deterministic charges (same program, same budget, same
+	// breach node), so every Alloc site charges from this table and
+	// runtime.MemStats is never consulted.
+	// ListSlotBytes charges one List slot per element: the container
+	// row, elements charge their own literals.
 	ListSlotBytes = 8
 	// DictEntryOverhead adds to len(key) on every dict entry (T11
 	// Q1): key bytes plus map-entry overhead, mirroring bindings.
