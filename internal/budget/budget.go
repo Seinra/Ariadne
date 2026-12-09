@@ -107,6 +107,23 @@ func New(limit Budget) *Tracker {
 	}
 }
 
+// UsedSteps reports consumed steps (limit minus remaining) for the
+// S7 trace artifact. Runtime reads it once per Run, post-eval, so
+// the trace cites exact consumption.
+func (tracker *Tracker) UsedSteps() int {
+	return tracker.stepLimit - tracker.remainingSteps
+}
+
+// UsedMem reports consumed Mem bytes for the S7 trace artifact.
+func (tracker *Tracker) UsedMem() int64 {
+	return tracker.memLimit - tracker.remainingMem
+}
+
+// UsedOut reports consumed Out bytes for the S7 trace artifact.
+func (tracker *Tracker) UsedOut() int {
+	return tracker.outLimit - tracker.remainingOut
+}
+
 // Step spends exactly one step for the node at span. A done context
 // fails first with rule cancelled (naming the context cause); an
 // exhausted quota fails with rule steps-exceeded (naming the rule and

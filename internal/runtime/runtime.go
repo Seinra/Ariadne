@@ -36,6 +36,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ import (
 	"github.com/Seinra/ariadne/internal/checker"
 	"github.com/Seinra/ariadne/internal/lexer"
 	"github.com/Seinra/ariadne/internal/parser"
+	"github.com/Seinra/ariadne/internal/trace"
 )
 
 // Rule names carried by Error.Rule (S4 shape).
@@ -240,19 +242,58 @@ func decodedLen(raw string) int64 {
 	return size
 }
 
-// Run evaluates prog and returns its value plus its bounded output.
-// It pre-flights with checker.Check under the same allow hook (a nil
-// prog yields Nil with no emission and no charge), derives a timeout
-// from limit.Wall when positive, then walks the tree charging one
+// outcomeOf maps a Run failure to its trace outcome: the S4 rule
+// that stopped it, or OutcomeOK when err is nil. Every Run fault
+// path returns a typed checker/budget/runtime error, so the fallback
+// is unreachable — it exists so an untyped surprise still yields a
+// trace instead of an empty outcome.
+func outcomeOf(err error) string {
+	if err == nil {
+		return trace.OutcomeOK
+	}
+	var checkErr *checker.Error
+	if errors.As(err, &checkErr) {
+		return checkErr.Rule
+	}
+	var budgetErr *budget.Error
+	if errors.As(err, &budgetErr) {
+		return budgetErr.Rule
+	}
+	var runErr *Error
+	if errors.As(err, &runErr) {
+		return runErr.Rule
+	}
+	return "error"
+}
+
+// Run evaluates prog and returns its value, its bounded output, and
+// its canonical trace artifact (S7). It pre-flights with
+// checker.Check under the same allow hook (a nil prog yields Nil
+// with no emission and no charge), derives a timeout from
+// limit.Wall when positive, then walks the tree charging one
 // budget step per AST node. After a clean eval it charges the total
 // emission bytes once against Out (post-eval, cancel first), then
-// bounds the emission with Bound for the artifact. Pre-flight faults
-// come back as *checker.Error, quota faults as *budget.Error,
-// evaluation faults as *runtime.Error — all S4-shaped and
-// distinguishable.
-func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, limit budget.Budget) (Result, error) {
+// bounds the emission with Bound for the artifact. The Trace is
+// populated on every path — success carries outcome ok, failures
+// carry the stopping S4 rule with the quotas consumed so far — so
+// every execution, clean or fail-closed, leaves citable evidence.
+// Failed runs emit no output (fail-closed: Output empty). Source
+// text travels only into the trace hash, never in the clear.
+// Pre-flight faults come back as *checker.Error, quota faults as
+// *budget.Error, evaluation faults as *runtime.Error — all
+// S4-shaped and distinguishable.
+func Run(ctx context.Context, src string, prog *parser.Program, allow func(string) bool, limit budget.Budget) (Result, trace.Trace, error) {
+	fail := func(res Result, tracker *budget.Tracker, err error) (Result, trace.Trace, error) {
+		var steps int
+		var mem int64
+		var out int
+		if tracker != nil {
+			steps, mem, out = tracker.UsedSteps(), tracker.UsedMem(), tracker.UsedOut()
+		}
+		return res, trace.Emit(src, steps, mem, out, "", false, outcomeOf(err)), err
+	}
 	if prog == nil {
-		return Result{Value: Nil{}}, nil
+		return Result{Value: Nil{}}, trace.Emit(src, 0, 0, 0, "", false, trace.OutcomeOK), nil
 	}
 	if limit.Wall > 0 {
 		var stop context.CancelFunc
@@ -260,7 +301,7 @@ func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, lim
 		defer stop()
 	}
 	if err := checker.Check(prog, allow); err != nil {
-		return Result{}, err
+		return fail(Result{}, nil, err)
 	}
 	state := &machine{
 		ctx:     ctx,
@@ -270,7 +311,7 @@ func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, lim
 	}
 	value, err := state.evalProgram(prog)
 	if err != nil {
-		return Result{}, err
+		return fail(Result{}, state.tracker, err)
 	}
 	// Emission order (owner-pinned): Out first (exceeds? fail with
 	// out-exceeded), then Tijera. A single post-eval charge keeps the
@@ -283,10 +324,13 @@ func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, lim
 	emission.WriteString(renderValue(value))
 	full := emission.String()
 	if err := state.tracker.AddOut(state.ctx, prog.Span, len(full)); err != nil {
-		return Result{}, err
+		return fail(Result{}, state.tracker, err)
 	}
 	bounded, truncated := Bound(full)
-	return Result{Value: value, Output: bounded, Truncated: truncated}, nil
+	res := Result{Value: value, Output: bounded, Truncated: truncated}
+	return res, trace.Emit(src,
+		state.tracker.UsedSteps(), state.tracker.UsedMem(), state.tracker.UsedOut(),
+		bounded, truncated, trace.OutcomeOK), nil
 }
 
 func (state *machine) evalProgram(prog *parser.Program) (Value, error) {
