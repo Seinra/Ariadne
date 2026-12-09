@@ -3,12 +3,14 @@
 // Run, and the Tracker enforces it node by node. Steps cost one per
 // evaluated AST node (fail-closed), Mem is spent through Alloc in
 // charged bytes (fail-closed, never runtime.MemStats), and Wall is
-// derived into the run context; Out rides along ignored until T9.
+// derived into the run context, and Out caps output bytes at emission
+// (T9: charged once, post-eval, in bytes like Mem).
 //
 // A zero Budget is deny-by-default: the first Step (or the first
-// nonzero Alloc) fails with a typed *Error. Cancellation always
-// precedes quota accounting: a done context reports rule cancelled
-// even when every quota is exhausted (precedence: cancel > mem > steps).
+// nonzero Alloc, or the first nonzero AddOut) fails with a typed
+// *Error. Cancellation always precedes quota accounting: a done
+// context reports rule cancelled even when every quota is exhausted
+// (precedence: cancel > mem > steps > out).
 //
 // Only the standard library is used.
 package budget
@@ -25,6 +27,7 @@ import (
 const (
 	RuleStepsExceeded = "steps-exceeded"
 	RuleMemExceeded   = "mem-exceeded"
+	RuleOutExceeded   = "out-exceeded"
 	RuleCancelled     = "cancelled"
 )
 
@@ -47,8 +50,9 @@ const (
 
 // Budget is the unified execution quota (S6). Steps counts AST nodes
 // evaluated (T7 enforced); Wall caps wall-clock time (T7 enforced via
-// the run context); Mem caps bytes and Out caps output bytes — both
-// stored from T7 but enforced only in T8/T9.
+// the run context); Mem caps bytes (stored from T7, enforced since
+// T8); Out caps output bytes (stored from T7, enforced since T9 —
+// charged once at emission, post-eval, in bytes like Mem).
 type Budget struct {
 	Steps int
 	Mem   int64
@@ -85,17 +89,21 @@ type Tracker struct {
 	stepLimit      int
 	remainingMem   int64
 	memLimit       int64
+	remainingOut   int
+	outLimit       int
 }
 
 // New opens a Tracker over limit. Steps and Mem are both spent by the
-// tracker (Step and Alloc); Wall is derived into the run context by
-// the caller (runtime.Run); Out waits for T9.
+// tracker (Step and Alloc); Out is spent by AddOut at emission;
+// Wall is derived into the run context by the caller (runtime.Run).
 func New(limit Budget) *Tracker {
 	return &Tracker{
 		remainingSteps: limit.Steps,
 		stepLimit:      limit.Steps,
 		remainingMem:   limit.Mem,
 		memLimit:       limit.Mem,
+		remainingOut:   limit.Out,
+		outLimit:       limit.Out,
 	}
 }
 
@@ -157,5 +165,43 @@ func (tracker *Tracker) Alloc(ctx context.Context, span lexer.Span, nbytes int64
 		}
 	}
 	tracker.remainingMem -= nbytes
+	return nil
+}
+
+// AddOut spends nbytes of the Out quota for the emission at span.
+// The runtime calls it exactly once per Run, post-eval, with the
+// total emission bytes (prints plus rendered final value). A done
+// context fails first with rule cancelled (cancel beats emission);
+// a negative charge fails closed (caller bug: refuse, never credit);
+// a charge past the remaining quota fails with rule out-exceeded,
+// naming the rule, the limit, and the requested bytes (S4 shape).
+// Success consumes the bytes and reports nil. A zero charge always
+// succeeds on a live context.
+func (tracker *Tracker) AddOut(ctx context.Context, span lexer.Span, nbytes int) error {
+	if cause := ctx.Err(); cause != nil {
+		return &Error{
+			Rule: RuleCancelled,
+			Msg:  fmt.Sprintf("cancelled: %v (rule: %s)", cause, RuleCancelled),
+			Pos:  spanPos(span),
+			Span: span,
+		}
+	}
+	if nbytes < 0 {
+		return &Error{
+			Rule: RuleOutExceeded,
+			Msg:  fmt.Sprintf("output exhausted (rule: %s, limit: %d bytes, need: %d bytes)", RuleOutExceeded, tracker.outLimit, nbytes),
+			Pos:  spanPos(span),
+			Span: span,
+		}
+	}
+	if nbytes > tracker.remainingOut {
+		return &Error{
+			Rule: RuleOutExceeded,
+			Msg:  fmt.Sprintf("output exhausted (rule: %s, limit: %d bytes, need: %d bytes)", RuleOutExceeded, tracker.outLimit, nbytes),
+			Pos:  spanPos(span),
+			Span: span,
+		}
+	}
+	tracker.remainingOut -= nbytes
 	return nil
 }

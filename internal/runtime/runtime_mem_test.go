@@ -51,16 +51,16 @@ func TestRunMemExactBoundaries(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
-				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem})
+			res, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
+				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) with %d bytes unexpected error: %v", tc.src, tc.exactMem, err)
 			}
-			if got != tc.want {
-				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, got, tc.want)
+			if res.Value != tc.want {
+				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, res.Value, tc.want)
 			}
 			_, err = runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
-				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem - 1})
+				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem - 1, Out: ampleOut})
 			var memErr *budget.Error
 			if !errors.As(err, &memErr) {
 				t.Fatalf("Run(%q) with %d bytes error type = %T, want *budget.Error (err: %v)",
@@ -85,7 +85,7 @@ func TestRunMemPrecedence(t *testing.T) {
 	// alloc is the breach that aborts the run (both quotas blown, mem
 	// reported).
 	_, err := runtime.Run(context.Background(), mustParse(t, "1"), allowAll,
-		budget.Budget{Steps: 1, Mem: 0})
+		budget.Budget{Steps: 1, Mem: 0, Out: ampleOut})
 	if ruleOf(err) != budget.RuleMemExceeded {
 		t.Fatalf("mem+steps exhausted rule = %q, want %q (err: %v)",
 			ruleOf(err), budget.RuleMemExceeded, err)
@@ -106,7 +106,7 @@ func TestRunMemSeedsFailClosedOnTinyMem(t *testing.T) {
 	for _, seed := range memFuzzSeeds {
 		t.Run(seed.name, func(t *testing.T) {
 			_, err := runtime.Run(context.Background(), mustParse(t, seed.src), allowAll,
-				budget.Budget{Steps: ampleSteps, Mem: 64})
+				budget.Budget{Steps: ampleSteps, Mem: 64, Out: ampleOut})
 			if ruleOf(err) != budget.RuleMemExceeded {
 				t.Fatalf("seed %q with 64 bytes rule = %q, want %q (err: %v)",
 					seed.name, ruleOf(err), budget.RuleMemExceeded, err)
@@ -127,23 +127,27 @@ func TestRunMemSeedsSucceedOnAmpleMem(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
-				budget.Budget{Steps: ampleSteps, Mem: ampleMem})
+			res, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
+				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("seed %q unexpected error: %v", tc.name, err)
 			}
-			if got != tc.want {
-				t.Fatalf("seed %q = %#v (len-sensitive), want %#v", tc.name, got, tc.want)
+			if res.Value != tc.want {
+				t.Fatalf("seed %q = %#v (len-sensitive), want %#v", tc.name, res.Value, tc.want)
 			}
 		})
 	}
 }
 
-func resultKey(value runtime.Value, err error) string {
+// resultKey folds a Run outcome into one comparable string for the
+// determinism probe (T9 reason: Result now carries the bounded
+// emission, so Output/Truncated join the key — same value with
+// different output is non-deterministic by definition).
+func resultKey(res runtime.Result, err error) string {
 	if err != nil {
 		return "err:" + err.Error()
 	}
-	return fmt.Sprintf("val:%T:%#v", value, value)
+	return fmt.Sprintf("val:%T:%#v|out:%q|trunc:%v", res.Value, res.Value, res.Output, res.Truncated)
 }
 
 func FuzzRunMem(f *testing.F) {
@@ -156,7 +160,7 @@ func FuzzRunMem(f *testing.F) {
 			// Syntax is parser-owned: the fuzzer probes evaluation only.
 			t.Skip("unparsable input")
 		}
-		limit := budget.Budget{Steps: 100000, Mem: 1 << 20}
+		limit := budget.Budget{Steps: 100000, Mem: 1 << 20, Out: 1 << 20}
 		first, firstErr := runtime.Run(context.Background(), prog, allowAll, limit)
 		second, secondErr := runtime.Run(context.Background(), prog, allowAll, limit)
 		if resultKey(first, firstErr) != resultKey(second, secondErr) {

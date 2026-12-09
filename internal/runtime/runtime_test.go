@@ -102,12 +102,12 @@ func TestRunEvalCorrect(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
+			res, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
 			}
-			if got != tc.want {
-				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, got, tc.want)
+			if res.Value != tc.want {
+				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, res.Value, tc.want)
 			}
 		})
 	}
@@ -126,12 +126,12 @@ func TestRunShortCircuitSkipsRHS(t *testing.T) {
 		{name: "and-false-skips", src: "false && f()", want: runtime.Bool(false)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: 3, Mem: ampleMem})
+			res, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: 3, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
 			}
-			if got != tc.want {
-				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, got, tc.want)
+			if res.Value != tc.want {
+				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, res.Value, tc.want)
 			}
 		})
 	}
@@ -160,14 +160,14 @@ func TestRunStepsExactBoundary(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps, Mem: ampleMem})
+			res, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) with %d steps unexpected error: %v", tc.src, tc.exactSteps, err)
 			}
-			if got != tc.want {
-				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, got, tc.want)
+			if res.Value != tc.want {
+				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, res.Value, tc.want)
 			}
-			_, err = runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps - 1, Mem: ampleMem})
+			_, err = runtime.Run(context.Background(), mustParse(t, tc.src), allowAll, budget.Budget{Steps: tc.exactSteps - 1, Mem: ampleMem, Out: ampleOut})
 			if ruleOf(err) != budget.RuleStepsExceeded {
 				t.Fatalf("Run(%q) with %d steps rule = %q, want %q (err: %v)",
 					tc.src, tc.exactSteps-1, ruleOf(err), budget.RuleStepsExceeded, err)
@@ -205,7 +205,7 @@ func TestRunFailClosed(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
+			_, err := runtime.Run(context.Background(), mustParse(t, tc.src), tc.allow, budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err == nil {
 				t.Fatalf("Run(%q) = nil error, want rule %q", tc.src, tc.wantRule)
 			}
@@ -238,7 +238,7 @@ func TestRunWallCancelled(t *testing.T) {
 		{name: "deadline-exceeded", ctx: expired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runtime.Run(tc.ctx, mustParse(t, "1"), allowAll, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
+			_, err := runtime.Run(tc.ctx, mustParse(t, "1"), allowAll, budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if ruleOf(err) != budget.RuleCancelled {
 				t.Fatalf("Run with %s context rule = %q, want %q (err: %v)",
 					tc.name, ruleOf(err), budget.RuleCancelled, err)
@@ -248,15 +248,16 @@ func TestRunWallCancelled(t *testing.T) {
 }
 
 func TestRunWallDerivationKeepsCleanRun(t *testing.T) {
-	// A Wall quota derives a timeout without disturbing a clean run;
-	// Mem/Out ride along ignored (T8/T9 own them).
-	got, err := runtime.Run(context.Background(), mustParse(t, "1 + 1"), allowAll,
+	// A Wall quota derives a timeout without disturbing a clean run
+	// (T9 reason: Out is enforced at emission now, so the 1<<20 quota
+	// covers the 1-byte emission of "1 + 1").
+	res, err := runtime.Run(context.Background(), mustParse(t, "1 + 1"), allowAll,
 		budget.Budget{Steps: ampleSteps, Mem: 1 << 20, Wall: time.Minute, Out: 1 << 20})
 	if err != nil {
 		t.Fatalf("Run unexpected error: %v", err)
 	}
-	if got != runtime.Int(2) {
-		t.Fatalf("Run = %#v, want %#v", got, runtime.Int(2))
+	if res.Value != runtime.Int(2) {
+		t.Fatalf("Run = %#v, want %#v", res.Value, runtime.Int(2))
 	}
 }
 
@@ -274,13 +275,13 @@ func TestRunStringEscapesDecoded(t *testing.T) {
 		{name: "carriage", src: "\"a\\rb\"", want: "a\rb"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
-				budget.Budget{Steps: ampleSteps, Mem: ampleMem})
+			res, err := runtime.Run(context.Background(), mustParse(t, tc.src), allowAll,
+				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
 			}
-			if got != tc.want {
-				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, got, tc.want)
+			if res.Value != tc.want {
+				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, res.Value, tc.want)
 			}
 		})
 	}
@@ -288,11 +289,17 @@ func TestRunStringEscapesDecoded(t *testing.T) {
 
 func TestRunNilProgramYieldsNil(t *testing.T) {
 	// R3-002: documented nil-yields-nil boundary pinned (no steps charged).
-	got, err := runtime.Run(context.Background(), nil, allowAll, budget.Budget{Steps: ampleSteps, Mem: ampleMem})
+	res, err := runtime.Run(context.Background(), nil, allowAll, budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err != nil {
 		t.Fatalf("Run(nil) unexpected error: %v", err)
 	}
-	if _, ok := got.(runtime.Nil); !ok {
-		t.Fatalf("Run(nil) = %#v, want runtime.Nil", got)
+	if _, ok := res.Value.(runtime.Nil); !ok {
+		t.Fatalf("Run(nil) = %#v, want runtime.Nil", res.Value)
+	}
+	if res.Output != "" {
+		t.Fatalf("Run(nil) output = %q, want empty (nil prog emits nothing)", res.Output)
+	}
+	if res.Truncated {
+		t.Fatal("Run(nil) truncated = true, want false")
 	}
 }

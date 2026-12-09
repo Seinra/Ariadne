@@ -3,7 +3,9 @@
 // budget step per evaluated AST node and honoring context cancellation
 // as the wall-clock bound. Calls resolve only through the same allow
 // hook the checker uses (nil opens all, mirroring Check); a denied
-// callee fails closed with rule unbound-callable.
+// callee fails closed with rule unbound-callable. The single builtin
+// print appends its rendered argument to the output sink and yields
+// nil — no registry, no variadics, exactly one argument.
 //
 // Values are the T7 minimum: 64-bit ints, strings, bools, and nil,
 // plus arithmetic, comparisons, && || ! and unary -. An if condition
@@ -14,15 +16,20 @@
 // Block and Program values are their last statement value (nil when
 // empty); a for value is its last body value (nil when it never runs);
 // an allowed call evaluates its args left to right and yields nil —
-// host-function dispatch arrives with Astrin compat (T11), so T7 calls
+// host-function dispatch arrives with Astrin compat (T11), so calls
 // prove gating and step accounting, not effects. Binary && and ||
-// short-circuit like Go: the skipped side costs no steps. Steps and
-// Mem are enforced; Budget Out rides along ignored until T9.
+// short-circuit like Go: the skipped side costs no steps. Steps,
+// Mem, and Out are all enforced (precedence: cancel > mem > steps >
+// out): Out is charged exactly once per Run, post-eval, with the
+// total emission bytes (prints plus rendered final value, no
+// separators), then the emission is bounded by the Tijera 16 KiB cap
+// with the verbatim Astrin marker and its authoritative flag.
 //
 // Every failure is a typed *Error naming its rule (S4 shape); budget
-// refusals (*budget.Error) and pre-flight rejections (*checker.Error)
-// pass through unchanged, so Run surfaces exactly one typed error per
-// cause, distinguishable with errors.As.
+// refusals (*budget.Error, including rule out-exceeded) and
+// pre-flight rejections (*checker.Error) pass through unchanged, so
+// Run surfaces exactly one typed error per cause, distinguishable
+// with errors.As.
 //
 // Only the standard library is used.
 package runtime
@@ -31,6 +38,8 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/Seinra/ariadne/internal/budget"
 	"github.com/Seinra/ariadne/internal/checker"
@@ -76,6 +85,72 @@ func fail(rule, msg string, span lexer.Span) *Error {
 	return &Error{Rule: rule, Msg: msg, Pos: spanPos(span), Span: span}
 }
 
+// printBuiltin is the single output builtin (T9): print(arg) appends
+// the rendered argument to the sink and yields nil. It is one name,
+// not a registry — general host-function dispatch waits for S5
+// post-MVP and is untouched here.
+const printBuiltin = "print"
+
+// TijeraLimit caps any Run emission (16 KiB, bytes). Verbatim Astrin
+// piso (internal/weave/router.go:13): the same bound the direct path carries,
+// so Ariadne output never exceeds what Astrin can quote.
+const TijeraLimit = 16 * 1024
+
+// TijeraMarker marks truncation; ASCII so the byte cap stays exact.
+// Derived from TijeraLimit so the text can never drift from the cap.
+// Consumers must read Result.Truncated, never sniff for this marker.
+var TijeraMarker = "...[tijera: truncated at " + strconv.Itoa(TijeraLimit) + " bytes]"
+
+// Bound enforces the tijera cap: content at or under the limit passes
+// through untouched; anything larger keeps the first TijeraLimit bytes
+// minus the marker (backed off to a rune boundary) plus the marker, so
+// the emitted total never exceeds the cap. The flag is authoritative —
+// callers copy it into Result.Truncated, never silent.
+func Bound(content string) (string, bool) {
+	if len(content) <= TijeraLimit {
+		return content, false
+	}
+	// The marker counts inside the cap: emitted bytes never exceed
+	// TijeraLimit. Back off to a rune boundary so the cut never
+	// splits a multibyte character.
+	cut := TijeraLimit - len(TijeraMarker)
+	for cut > 0 && !utf8.RuneStart(content[cut]) {
+		cut--
+	}
+	return content[:cut] + TijeraMarker, true
+}
+
+// Result is the T9 emission: the program value plus its bounded
+// output. Output carries the Tijera-bounded emission (prints in
+// order, then the rendered final value); Truncated reports whether
+// Bound cut it. The full emission bytes — before the Tijera cut —
+// are what the Out quota charges.
+type Result struct {
+	Value     Value
+	Output    string
+	Truncated bool
+}
+
+// renderValue renders a value to its canonical output form: ints as
+// decimal, bools as true/false, nil as nil, strings raw (no quotes).
+func renderValue(value Value) string {
+	switch typed := value.(type) {
+	case Int:
+		return strconv.FormatInt(int64(typed), 10)
+	case Bool:
+		if bool(typed) {
+			return "true"
+		}
+		return "false"
+	case Nil:
+		return "nil"
+	case String:
+		return string(typed)
+	default:
+		return "unknown"
+	}
+}
+
 // Value is a T7 runtime value: Int, String, Bool, or Nil.
 type Value interface {
 	valueNode()
@@ -118,13 +193,16 @@ func typeName(value Value) string {
 }
 
 // machine holds the per-Run evaluation state: the quota tracker,
-// the allow hook, and the live for-bindings. Evaluation is
-// single-threaded by construction; the machine is never shared.
+// the allow hook, the live for-bindings, and the print sink (prints
+// accumulate rendered args in order; the emission joins them with the
+// rendered final value). Evaluation is single-threaded by
+// construction; the machine is never shared.
 type machine struct {
 	ctx     context.Context
 	tracker *budget.Tracker
 	allow   func(string) bool
 	bound   map[string]Value
+	prints  []string
 }
 
 // memCostOf returns the fixed T8 charge for entering node: the value
@@ -162,15 +240,19 @@ func decodedLen(raw string) int64 {
 	return size
 }
 
-// Run evaluates prog and returns its value. It pre-flights with
-// checker.Check under the same allow hook (a nil prog yields nil),
-// derives a timeout from limit.Wall when positive, then walks the
-// tree charging one budget step per AST node. Pre-flight faults come
-// back as *checker.Error, quota faults as *budget.Error, evaluation
-// faults as *runtime.Error — all S4-shaped and distinguishable.
-func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, limit budget.Budget) (Value, error) {
+// Run evaluates prog and returns its value plus its bounded output.
+// It pre-flights with checker.Check under the same allow hook (a nil
+// prog yields Nil with no emission and no charge), derives a timeout
+// from limit.Wall when positive, then walks the tree charging one
+// budget step per AST node. After a clean eval it charges the total
+// emission bytes once against Out (post-eval, cancel first), then
+// bounds the emission with Bound for the artifact. Pre-flight faults
+// come back as *checker.Error, quota faults as *budget.Error,
+// evaluation faults as *runtime.Error — all S4-shaped and
+// distinguishable.
+func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, limit budget.Budget) (Result, error) {
 	if prog == nil {
-		return Nil{}, nil
+		return Result{Value: Nil{}}, nil
 	}
 	if limit.Wall > 0 {
 		var stop context.CancelFunc
@@ -178,7 +260,7 @@ func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, lim
 		defer stop()
 	}
 	if err := checker.Check(prog, allow); err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	state := &machine{
 		ctx:     ctx,
@@ -186,7 +268,25 @@ func Run(ctx context.Context, prog *parser.Program, allow func(string) bool, lim
 		allow:   allow,
 		bound:   make(map[string]Value),
 	}
-	return state.evalProgram(prog)
+	value, err := state.evalProgram(prog)
+	if err != nil {
+		return Result{}, err
+	}
+	// Emission order (owner-pinned): Out first (exceeds? fail with
+	// out-exceeded), then Tijera. A single post-eval charge keeps the
+	// cancel > mem > steps > out precedence: eval faults return
+	// above, and AddOut checks the context before the quota.
+	emission := &strings.Builder{}
+	for _, printed := range state.prints {
+		emission.WriteString(printed)
+	}
+	emission.WriteString(renderValue(value))
+	full := emission.String()
+	if err := state.tracker.AddOut(state.ctx, prog.Span, len(full)); err != nil {
+		return Result{}, err
+	}
+	bounded, truncated := Bound(full)
+	return Result{Value: value, Output: bounded, Truncated: truncated}, nil
 }
 
 func (state *machine) evalProgram(prog *parser.Program) (Value, error) {
@@ -321,16 +421,31 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 }
 
 // evalCall gates the callee through allow (nil opens all, mirroring
-// Check), evaluates args left to right for their steps, and yields
-// nil: T7 has no host-function registry, so calls prove gating, not
-// effects. The gate duplicates the pre-flight by design — eval never
-// trusts the caller to have checked.
+// Check), then dispatches: print evaluates its single arg and appends
+// the render to the sink, yielding nil; any other allowed call
+// evaluates its args left to right for their steps and yields nil.
+// T9 has no host-function registry, so non-print calls prove gating,
+// not effects. The gate duplicates the pre-flight by design — eval
+// never trusts the caller to have checked.
 func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 	name := call.Func.Name
 	if state.allow != nil && !state.allow(name) {
 		return nil, fail(RuleUnboundCallable,
 			fmt.Sprintf("unbound callable %q (rule: %s)", name, RuleUnboundCallable),
 			call.Func.Span)
+	}
+	if name == printBuiltin {
+		if len(call.Args) != 1 {
+			return nil, fail(RuleTypeError,
+				fmt.Sprintf("print needs exactly 1 argument, got %d (rule: %s)", len(call.Args), RuleTypeError),
+				call.Span)
+		}
+		rendered, err := state.evalNode(call.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		state.prints = append(state.prints, renderValue(rendered))
+		return Nil{}, nil
 	}
 	for _, arg := range call.Args {
 		if _, err := state.evalNode(arg); err != nil {
