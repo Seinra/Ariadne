@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{ for i in 4000 { i } }")

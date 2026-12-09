@@ -17,7 +17,7 @@
 // host-function dispatch arrives with Astrin compat (T11), so T7 calls
 // prove gating and step accounting, not effects. Binary && and ||
 // short-circuit like Go: the skipped side costs no steps. Steps and
-// wall are enforced; Budget Mem/Out ride along ignored until T8/T9.
+// Mem are enforced; Budget Out rides along ignored until T9.
 //
 // Every failure is a typed *Error naming its rule (S4 shape); budget
 // refusals (*budget.Error) and pre-flight rejections (*checker.Error)
@@ -117,14 +117,49 @@ func typeName(value Value) string {
 	}
 }
 
-// machine holds the per-Run evaluation state: the step tracker, the
-// allow hook, and the live for-bindings. Evaluation is
+// machine holds the per-Run evaluation state: the quota tracker,
+// the allow hook, and the live for-bindings. Evaluation is
 // single-threaded by construction; the machine is never shared.
 type machine struct {
 	ctx     context.Context
 	tracker *budget.Tracker
 	allow   func(string) bool
 	bound   map[string]Value
+}
+
+// memCostOf returns the fixed T8 charge for entering node: the value
+// bytes a leaf materializes, or one frame per Block level. Interior
+// nodes cost 0 here — their allocations (concat results, for-bindings)
+// charge at their creation point, after their own Step.
+func memCostOf(node parser.Stmt) int64 {
+	switch typed := node.(type) {
+	case *parser.Block:
+		return budget.FrameBytes
+	case *parser.IntLit:
+		return budget.IntBytes
+	case *parser.BoolLit:
+		return budget.BoolBytes
+	case *parser.NilLit:
+		return 0
+	case *parser.StringLit:
+		return decodedLen(typed.Value)
+	default:
+		return 0
+	}
+}
+
+// decodedLen counts the decoded bytes of a raw string literal without
+// allocating: it mirrors the evalString scan, so the pre-charge in
+// memCostOf covers the make/append below byte for byte.
+func decodedLen(raw string) int64 {
+	var size int64
+	for idx := 1; idx+1 < len(raw); idx++ {
+		if raw[idx] == '\\' {
+			idx++
+		}
+		size++
+	}
+	return size
 }
 
 // Run evaluates prog and returns its value. It pre-flights with
@@ -169,11 +204,18 @@ func (state *machine) evalProgram(prog *parser.Program) (Value, error) {
 	return result, nil
 }
 
-// evalNode charges one step for node, then evaluates it. The
-// checker pre-flight guarantees bound idents and allowed callees, so
-// the undefined-name and unbound-callable guards below are interior:
-// they cite Check as their producer and carry no direct pin.
+// evalNode charges the node's fixed memory cost first, then one
+// step, then evaluates it. Mem-before-Step keeps the documented
+// precedence (cancel > mem > steps): every Alloc checks the context
+// first, and memory is spent before steps at every node that
+// allocates. The checker pre-flight guarantees bound idents and
+// allowed callees, so the undefined-name and unbound-callable guards
+// below are interior: they cite Check as their producer and carry no
+// direct pin.
 func (state *machine) evalNode(node parser.Stmt) (Value, error) {
+	if err := state.tracker.Alloc(state.ctx, node.NodeSpan(), memCostOf(node)); err != nil {
+		return nil, err
+	}
 	if err := state.tracker.Step(state.ctx, node.NodeSpan()); err != nil {
 		return nil, err
 	}
@@ -257,6 +299,12 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 	previous, hadPrevious := state.bound[name]
 	result := Value(Nil{})
 	for counter := int64(0); counter < int64(total); counter++ {
+		// Every iteration writes a fresh binding: charge len(name)
+		// plus the map-entry overhead. The restore below reuses the
+		// entry and charges nothing.
+		if err := state.tracker.Alloc(state.ctx, stmt.Var.Span, int64(len(name))+budget.BindingOverhead); err != nil {
+			return nil, err
+		}
 		state.bound[name] = Int(counter)
 		body, err := state.evalNode(stmt.Body)
 		if err != nil {
@@ -314,7 +362,9 @@ func (state *machine) evalInt(lit *parser.IntLit) (Value, error) {
 
 func (state *machine) evalString(lit *parser.StringLit) (Value, error) {
 	raw := lit.Value
-	decoded := make([]byte, 0, len(raw))
+	// Pre-charged by memCostOf: cap the buffer at the exact decoded
+	// length so the appends below never grow past the quota spent.
+	decoded := make([]byte, 0, decodedLen(raw))
 	for idx := 1; idx+1 < len(raw); idx++ {
 		char := raw[idx]
 		if char != '\\' {
@@ -408,6 +458,12 @@ func (state *machine) evalArithmetic(expr *parser.BinaryExpr, left Value) (Value
 	if expr.Op == lexer.Plus {
 		if first, ok := left.(String); ok {
 			if second, ok := right.(String); ok {
+				// A concat materializes a fresh string: charge the
+				// full new length. Operands were charged when their
+				// literals were entered.
+				if err := state.tracker.Alloc(state.ctx, expr.Span, int64(len(first)+len(second))); err != nil {
+					return nil, err
+				}
 				return first + second, nil
 			}
 		}
