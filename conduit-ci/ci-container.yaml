@@ -1,0 +1,28 @@
+---
+# Go via Conduit — Leg B containerized (default
+# image): hermetic Linux proof vs host toolchain.
+# Scope: the step pins backend: podman, so this
+# leg stays containerized under any server default
+# (motive: image: alone never routes).
+# Probe: go version, not setup-go (flora ships go
+# in-container at /opt/conduit/bin).
+# Pins: toolchain in go.mod (go directive); image
+# digest lives in the runner (never copied here).
+# No-go: never -race (needs cgo, breaks zero-CGO).
+# Workaround: overlay copy to /tmp/lane first —
+# applies while the 9p bind rejects file locks
+# (RLock go.mod: function not implemented).
+# Cwd is the checkout: relative paths only
+# (D:/... is absent in-container).
+# Fire: conduit_run kind=generic + this file.
+image: default
+commands:
+  - backend: podman
+    command: >
+      mkdir -p /tmp/lane /tmp/gocache /tmp/gotmp &&
+      cp -r . /tmp/lane && cd /tmp/lane &&
+      export GOCACHE=/tmp/gocache GOTMPDIR=/tmp/gotmp &&
+      go version &&
+      CGO_ENABLED=0 go build ./... &&
+      CGO_ENABLED=0 go vet ./... &&
+      CGO_ENABLED=0 go test ./... -count=1

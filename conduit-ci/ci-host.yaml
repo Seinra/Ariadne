@@ -1,0 +1,12 @@
+# Go via Conduit — Leg A host-only: suite on the
+# Windows host toolchain (no checkout; steps cd live tree).
+# Probe: go version, not setup-go (runner ships it).
+# Pins: toolchain in go.mod (go directive); CGO inline.
+# No-go: never -race (needs cgo, breaks zero-CGO);
+# never mutating commands (live tree, no checkout).
+# Fire: conduit_run kind=generic + this file.
+commands:
+  - {command: "cd D:/Proyectos/Ariadne && go version"}
+  - {command: "cd D:/Proyectos/Ariadne && CGO_ENABLED=0 go build ./..."}
+  - {command: "cd D:/Proyectos/Ariadne && CGO_ENABLED=0 go vet ./..."}
+  - {command: "cd D:/Proyectos/Ariadne && CGO_ENABLED=0 go test ./... -count=1"}
