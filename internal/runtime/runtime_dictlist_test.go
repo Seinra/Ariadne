@@ -2,12 +2,14 @@ package runtime_test
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/Seinra/ariadne/internal/budget"
 	"github.com/Seinra/ariadne/internal/checker"
+	"github.com/Seinra/ariadne/internal/lexer"
 	"github.com/Seinra/ariadne/internal/runtime"
 )
 
@@ -313,5 +315,53 @@ func TestRunDictListSeedsPinnedAsUnit(t *testing.T) {
 	}
 	if len(dictListFuzzSeeds) == 0 {
 		t.Fatal("seed matrix is empty")
+	}
+}
+
+// TestRunIndexMessagesByteExact pins every index refusal byte for
+// byte: the H9 helper must preserve each message and span exactly.
+// Hand-derived from the source: single-line programs, so column =
+// offset+1 and spans cover the offending literal (index node) or
+// the base (not-indexable).
+func TestRunIndexMessagesByteExact(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		msg  string
+		span lexer.Span
+	}{
+		{name: "list non-int", src: `[1, 2]["a"]`, msg: `list index must be int, got string (rule: type-error)`, span: lexer.Span{Start: 7, End: 10}},
+		{name: "list negative", src: "[1, 2][-1]", msg: "negative list index -1 (rule: type-error)", span: lexer.Span{Start: 7, End: 9}},
+		{name: "list out of range", src: "[1, 2][2]", msg: "list index 2 out of range (len 2) (rule: type-error)", span: lexer.Span{Start: 7, End: 8}},
+		{name: "string non-int", src: `"ab"["a"]`, msg: `string index must be int, got string (rule: type-error)`, span: lexer.Span{Start: 5, End: 8}},
+		{name: "string negative", src: `"ab"[-1]`, msg: "negative string index -1 (rule: type-error)", span: lexer.Span{Start: 5, End: 7}},
+		{name: "string out of range", src: `"ab"[2]`, msg: "string index 2 out of range (len 2) (rule: type-error)", span: lexer.Span{Start: 5, End: 6}},
+		{name: "dict missing key", src: `{"a": 1}["b"]`, msg: `missing dict key "b" (rule: type-error)`, span: lexer.Span{Start: 9, End: 12}},
+		{name: "dict non-string key", src: `{"a": 1}[0]`, msg: "dict index must be string, got int (rule: type-error)", span: lexer.Span{Start: 9, End: 10}},
+		{name: "int not indexable", src: `1[0]`, msg: "not indexable: int (rule: type-error)", span: lexer.Span{Start: 0, End: 1}},
+		{name: "bool not indexable", src: `true[0]`, msg: "not indexable: bool (rule: type-error)", span: lexer.Span{Start: 0, End: 4}},
+		{name: "nil not indexable", src: `nil[0]`, msg: "not indexable: nil (rule: type-error)", span: lexer.Span{Start: 0, End: 3}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
+			if err == nil {
+				t.Fatalf("Run(%q) = nil error, want type-error", tc.src)
+			}
+			var runErr *runtime.Error
+			if !errors.As(err, &runErr) {
+				t.Fatalf("Run(%q) error is %T, want *runtime.Error", tc.src, err)
+			}
+			if runErr.Rule != runtime.RuleTypeError {
+				t.Fatalf("Run(%q) rule = %q, want type-error", tc.src, runErr.Rule)
+			}
+			if runErr.Msg != tc.msg {
+				t.Fatalf("Run(%q) msg = %q, want %q", tc.src, runErr.Msg, tc.msg)
+			}
+			if runErr.Span != tc.span {
+				t.Fatalf("Run(%q) span = %+v, want %+v", tc.src, runErr.Span, tc.span)
+			}
+		})
 	}
 }

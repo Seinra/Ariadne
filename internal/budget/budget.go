@@ -188,7 +188,7 @@ func (tracker *Tracker) Alloc(ctx context.Context, span lexer.Span, nbytes int64
 	if nbytes < 0 {
 		return &Error{
 			Rule: RuleMemExceeded,
-			Msg:  fmt.Sprintf("memory exhausted (rule: %s, limit: %d bytes, need: %d bytes)", RuleMemExceeded, tracker.memLimit, nbytes),
+			Msg:  fmt.Sprintf("negative mem charge refused (caller bug, rule: %s, need: %d bytes)", RuleMemExceeded, nbytes),
 			Pos:  spanPos(span),
 			Span: span,
 		}
@@ -226,7 +226,7 @@ func (tracker *Tracker) AddOut(ctx context.Context, span lexer.Span, nbytes int)
 	if nbytes < 0 {
 		return &Error{
 			Rule: RuleOutExceeded,
-			Msg:  fmt.Sprintf("output exhausted (rule: %s, limit: %d bytes, need: %d bytes)", RuleOutExceeded, tracker.outLimit, nbytes),
+			Msg:  fmt.Sprintf("negative out charge refused (caller bug, rule: %s, need: %d bytes)", RuleOutExceeded, nbytes),
 			Pos:  spanPos(span),
 			Span: span,
 		}

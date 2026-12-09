@@ -3,7 +3,6 @@ package runtime_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -137,17 +136,6 @@ func TestRunMemSeedsSucceedOnAmpleMem(t *testing.T) {
 			}
 		})
 	}
-}
-
-// resultKey folds a Run outcome into one comparable string for the
-// determinism probe (T9 reason: Result now carries the bounded
-// emission, so Output/Truncated join the key — same value with
-// different output is non-deterministic by definition).
-func resultKey(res runtime.Result, err error) string {
-	if err != nil {
-		return "err:" + err.Error()
-	}
-	return fmt.Sprintf("val:%T:%#v|out:%q|trunc:%v", res.Value, res.Value, res.Output, res.Truncated)
 }
 
 func FuzzRunMem(f *testing.F) {

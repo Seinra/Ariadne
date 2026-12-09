@@ -149,25 +149,29 @@ type Result struct {
 // `[]` empty); dicts render `{"k": v}` pairs joined with ", "
 // with keys sorted (determinism) and quoted via strconv.Quote
 // (`{}` empty, `{"a": 1}` single). Nested values recurse.
-func renderValue(value Value) string {
+func renderValue(value Value, span lexer.Span) (string, error) {
 	switch typed := value.(type) {
 	case Int:
-		return strconv.FormatInt(int64(typed), 10)
+		return strconv.FormatInt(int64(typed), 10), nil
 	case Bool:
 		if bool(typed) {
-			return "true"
+			return "true", nil
 		}
-		return "false"
+		return "false", nil
 	case Nil:
-		return "nil"
+		return "nil", nil
 	case String:
-		return string(typed)
+		return string(typed), nil
 	case List:
 		parts := make([]string, len(typed))
 		for idx, elem := range typed {
-			parts[idx] = renderValue(elem)
+			rendered, err := renderValue(elem, span)
+			if err != nil {
+				return "", err
+			}
+			parts[idx] = rendered
 		}
-		return "[" + strings.Join(parts, " ") + "]"
+		return "[" + strings.Join(parts, " ") + "]", nil
 	case Dict:
 		keys := make([]string, 0, len(typed))
 		for key := range typed {
@@ -176,11 +180,21 @@ func renderValue(value Value) string {
 		sort.Strings(keys)
 		parts := make([]string, 0, len(keys))
 		for _, key := range keys {
-			parts = append(parts, strconv.Quote(key)+": "+renderValue(typed[key]))
+			rendered, err := renderValue(typed[key], span)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, strconv.Quote(key)+": "+rendered)
 		}
-		return "{" + strings.Join(parts, ", ") + "}"
+		return "{" + strings.Join(parts, ", ") + "}", nil
 	default:
-		return "unknown"
+		// Unreachable today: every Value kind the language builds
+		// has an explicit case above. A future kind that reaches
+		// here fails closed instead of silently rendering
+		// "unknown", forcing its author to add the case.
+		return "", fail(RuleTypeError,
+			fmt.Sprintf("cannot render value of unhandled type (rule: %s)", RuleTypeError),
+			span)
 	}
 }
 
@@ -290,8 +304,9 @@ func memCostOf(node parser.Stmt) int64 {
 }
 
 // decodedLen counts the decoded bytes of a raw string literal without
-// allocating: it mirrors the evalString scan, so the pre-charge in
-// memCostOf covers the make/append below byte for byte.
+// allocating: it mirrors the evalString scan, and the shared
+// stringEscapes table below is the single definition both rely on —
+// the parity test fails loudly if they ever disagree.
 func decodedLen(raw string) int64 {
 	var size int64
 	for idx := 1; idx+1 < len(raw); idx++ {
@@ -328,7 +343,12 @@ func outcomeOf(err error) string {
 }
 
 // Run evaluates prog and returns its value, its bounded output, and
-// its canonical trace artifact (S7). It pre-flights with
+// its canonical trace artifact (S7). src MUST be the exact source
+// text prog was parsed from: the trace hashes src while evaluation
+// runs prog, so a mismatch would silently attribute one program's
+// execution to another program's hash. Parse-once-run-once callers
+// satisfy this by construction.
+// It pre-flights with
 // checker.Check under the same allow hook (a nil prog yields Nil
 // with no emission and no charge), derives a timeout from
 // limit.Wall when positive, then walks the tree charging one
@@ -351,10 +371,10 @@ func Run(ctx context.Context, src string, prog *parser.Program, allow func(strin
 		if tracker != nil {
 			steps, mem, out = tracker.UsedSteps(), tracker.UsedMem(), tracker.UsedOut()
 		}
-		return res, trace.Emit(src, steps, mem, out, "", false, outcomeOf(err)), err
+		return res, trace.Emit(trace.EmitParams{Src: src, Steps: steps, Mem: mem, Out: out, Output: "", Truncated: false, Outcome: outcomeOf(err)}), err
 	}
 	if prog == nil {
-		return Result{Value: Nil{}}, trace.Emit(src, 0, 0, 0, "", false, trace.OutcomeOK), nil
+		return Result{Value: Nil{}}, trace.Emit(trace.EmitParams{Src: src, Outcome: trace.OutcomeOK}), nil
 	}
 	if limit.Wall > 0 {
 		var stop context.CancelFunc
@@ -382,16 +402,21 @@ func Run(ctx context.Context, src string, prog *parser.Program, allow func(strin
 	for _, printed := range state.prints {
 		emission.WriteString(printed)
 	}
-	emission.WriteString(renderValue(value))
+	rendered, err := renderValue(value, prog.Span)
+	if err != nil {
+		return fail(Result{}, state.tracker, err)
+	}
+	emission.WriteString(rendered)
 	full := emission.String()
 	if err := state.tracker.AddOut(state.ctx, prog.Span, len(full)); err != nil {
 		return fail(Result{}, state.tracker, err)
 	}
 	bounded, truncated := Bound(full)
 	res := Result{Value: value, Output: bounded, Truncated: truncated}
-	return res, trace.Emit(src,
-		state.tracker.UsedSteps(), state.tracker.UsedMem(), state.tracker.UsedOut(),
-		bounded, truncated, trace.OutcomeOK), nil
+	return res, trace.Emit(trace.EmitParams{
+		Src: src, Steps: state.tracker.UsedSteps(), Mem: state.tracker.UsedMem(), Out: state.tracker.UsedOut(),
+		Output: bounded, Truncated: truncated, Outcome: trace.OutcomeOK,
+	}), nil
 }
 
 func (state *machine) evalProgram(prog *parser.Program) (Value, error) {
@@ -559,7 +584,11 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 		if err != nil {
 			return nil, err
 		}
-		state.prints = append(state.prints, renderValue(rendered))
+		text, err := renderValue(rendered, call.Span)
+		if err != nil {
+			return nil, err
+		}
+		state.prints = append(state.prints, text)
 		return Nil{}, nil
 	}
 	if name == lenBuiltin {
@@ -613,6 +642,14 @@ func (state *machine) evalInt(lit *parser.IntLit) (Value, error) {
 	return Int(number), nil
 }
 
+var stringEscapes = map[byte]byte{
+	'\\': '\\',
+	'"':  '"',
+	'n':  '\n',
+	't':  '\t',
+	'r':  '\r',
+}
+
 func (state *machine) evalString(lit *parser.StringLit) (Value, error) {
 	raw := lit.Value
 	// Pre-charged by memCostOf: cap the buffer at the exact decoded
@@ -625,18 +662,8 @@ func (state *machine) evalString(lit *parser.StringLit) (Value, error) {
 			continue
 		}
 		idx++
-		switch raw[idx] {
-		case '\\':
-			decoded = append(decoded, '\\')
-		case '"':
-			decoded = append(decoded, '"')
-		case 'n':
-			decoded = append(decoded, '\n')
-		case 't':
-			decoded = append(decoded, '\t')
-		case 'r':
-			decoded = append(decoded, '\r')
-		default:
+		decodedByte, ok := stringEscapes[raw[idx]]
+		if !ok {
 			// Defensive: the lexer rejects every other escape, so
 			// this arm cites the lexer as its producer and carries
 			// no direct pin.
@@ -644,6 +671,7 @@ func (state *machine) evalString(lit *parser.StringLit) (Value, error) {
 				fmt.Sprintf("invalid string escape (rule: %s)", RuleTypeError),
 				lit.Span)
 		}
+		decoded = append(decoded, decodedByte)
 	}
 	return String(decoded), nil
 }
@@ -697,6 +725,14 @@ func (state *machine) evalDict(lit *parser.DictLit) (Value, error) {
 // other base is a positioned type-error naming the base type.
 // Results reuse the stored value: no Mem charge beyond the nodes'
 // own Steps.
+// indexFail builds every index refusal with one contract: the S4
+// rule, the positioned span, and a message naming the refusal.
+// Callers pass the message without the rule trailer — it is
+// appended here, so wording and span source stay in one place.
+func indexFail(format string, span lexer.Span, args ...any) *Error {
+	return fail(RuleTypeError, fmt.Sprintf(format+" (rule: %s)", append(args, RuleTypeError)...), span)
+}
+
 func (state *machine) evalIndex(expr *parser.IndexExpr) (Value, error) {
 	base, err := state.evalNode(expr.Base)
 	if err != nil {
@@ -710,58 +746,40 @@ func (state *machine) evalIndex(expr *parser.IndexExpr) (Value, error) {
 	case List:
 		position, ok := index.(Int)
 		if !ok {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("list index must be int, got %s (rule: %s)", typeName(index), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("list index must be int, got %s", expr.Index.NodeSpan(), typeName(index))
 		}
 		if position < 0 {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("negative list index %d (rule: %s)", int64(position), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("negative list index %d", expr.Index.NodeSpan(), int64(position))
 		}
 		if int64(position) >= int64(len(typed)) {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("list index %d out of range (len %d) (rule: %s)", int64(position), len(typed), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("list index %d out of range (len %d)", expr.Index.NodeSpan(), int64(position), len(typed))
 		}
 		return typed[position], nil
 	case String:
 		position, ok := index.(Int)
 		if !ok {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("string index must be int, got %s (rule: %s)", typeName(index), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("string index must be int, got %s", expr.Index.NodeSpan(), typeName(index))
 		}
 		raw := string(typed)
 		if position < 0 {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("negative string index %d (rule: %s)", int64(position), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("negative string index %d", expr.Index.NodeSpan(), int64(position))
 		}
 		if int64(position) >= int64(len(raw)) {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("string index %d out of range (len %d) (rule: %s)", int64(position), len(raw), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("string index %d out of range (len %d)", expr.Index.NodeSpan(), int64(position), len(raw))
 		}
 		return String(raw[position : position+1]), nil
 	case Dict:
 		key, ok := index.(String)
 		if !ok {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("dict index must be string, got %s (rule: %s)", typeName(index), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("dict index must be string, got %s", expr.Index.NodeSpan(), typeName(index))
 		}
 		value, ok := typed[string(key)]
 		if !ok {
-			return nil, fail(RuleTypeError,
-				fmt.Sprintf("missing dict key %q (rule: %s)", string(key), RuleTypeError),
-				expr.Index.NodeSpan())
+			return nil, indexFail("missing dict key %q", expr.Index.NodeSpan(), string(key))
 		}
 		return value, nil
 	default:
-		return nil, fail(RuleTypeError,
-			fmt.Sprintf("not indexable: %s (rule: %s)", typeName(base), RuleTypeError),
-			expr.Base.NodeSpan())
+		return nil, indexFail("not indexable: %s", expr.Base.NodeSpan(), typeName(base))
 	}
 }
 
