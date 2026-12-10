@@ -1,8 +1,8 @@
 // Package runtime is the T7 tree-walking evaluator over checked ASTs
 // (S1,S6): it runs programs that passed checker.Check, spending one
 // budget step per evaluated AST node and honoring context cancellation
-// as the wall-clock bound. Calls resolve only through the same allow
-// hook the checker uses (nil opens all, mirroring Check); a denied
+// as the wall-clock bound. Calls resolve only through the host Allow
+// hook the checker uses (a nil Allow opens all, mirroring Check); a denied
 // callee fails closed with rule unbound-callable. The single builtin
 // print appends its rendered argument to the output sink and yields
 // nil — no registry, no variadics, exactly one argument.
@@ -16,8 +16,8 @@
 // Block and Program values are their last statement value (nil when
 // empty); a for value is its last body value (nil when it never runs);
 // an allowed call evaluates its args left to right and yields nil —
-// host-function dispatch arrives with Astrin compat (T11), so calls
-// prove gating and step accounting, not effects. Binary && and ||
+// host-function dispatch is parked (S5), so calls prove gating and
+// step accounting, not effects. Binary && and ||
 // short-circuit like Go: the skipped side costs no steps. Steps,
 // Mem, and Out are all enforced (precedence: cancel > mem > steps >
 // out): Out is charged exactly once per Run, post-eval, with the
@@ -259,7 +259,7 @@ func typeName(value Value) string {
 }
 
 // machine holds the per-Run evaluation state: the quota tracker,
-// the allow hook, the live for-bindings, and the print sink (prints
+// the host Allow gate, the live for-bindings, and the print sink (prints
 // accumulate rendered args in order; the emission joins them with the
 // rendered final value). Evaluation is single-threaded by
 // construction; the machine is never shared.
@@ -349,7 +349,7 @@ func outcomeOf(err error) string {
 // execution to another program's hash. Parse-once-run-once callers
 // satisfy this by construction.
 // It pre-flights with
-// checker.Check under the same allow hook (a nil prog yields Nil
+// checker.Check under the same host (a nil prog yields Nil
 // with no emission and no charge), derives a timeout from
 // limit.Wall when positive, then walks the tree charging one
 // budget step per AST node. After a clean eval it charges the total
@@ -363,7 +363,7 @@ func outcomeOf(err error) string {
 // Pre-flight faults come back as *checker.Error, quota faults as
 // *budget.Error, evaluation faults as *runtime.Error — all
 // S4-shaped and distinguishable.
-func Run(ctx context.Context, src string, prog *parser.Program, allow func(string) bool, limit budget.Budget) (Result, trace.Trace, error) {
+func Run(ctx context.Context, src string, prog *parser.Program, host checker.Host, limit budget.Budget) (Result, trace.Trace, error) {
 	fail := func(res Result, tracker *budget.Tracker, err error) (Result, trace.Trace, error) {
 		var steps int
 		var mem int64
@@ -381,13 +381,13 @@ func Run(ctx context.Context, src string, prog *parser.Program, allow func(strin
 		ctx, stop = context.WithTimeout(ctx, limit.Wall)
 		defer stop()
 	}
-	if err := checker.Check(prog, allow); err != nil {
+	if err := checker.Check(prog, host); err != nil {
 		return fail(Result{}, nil, err)
 	}
 	state := &machine{
 		ctx:     ctx,
 		tracker: budget.New(limit),
-		allow:   allow,
+		allow:   host.Allow,
 		bound:   make(map[string]Value),
 	}
 	value, err := state.evalProgram(prog)
@@ -562,11 +562,13 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 // and yields the count (list elements, string bytes, dict keys)
 // without Mem charge (index/len reuse values); any other allowed call
 // evaluates its args left to right for their steps and yields nil.
-// T11 keeps T9's shape — two named builtins, still no host-function
-// registry (S5 post-MVP). Arity and operand types are runtime-owned
-// (gap L19, vigente): anything but exactly 1 fitting argument fails
-// closed as type-error naming the builtin. The gate duplicates the
-// pre-flight by design — eval never trusts the caller to have checked.
+// T14 keeps the two-named-builtin shape with checker-pinned arity 1
+// (never registry entries; S5 post-MVP still dispatches nothing).
+// Operand types stay runtime-owned: anything but exactly 1 fitting
+// argument fails closed as type-error naming the builtin. The
+// pre-flight pins the same arity first (rule arity-mismatch), so the
+// checks below are interior defense — the gate duplicates the
+// pre-flight by design: eval never trusts the caller to have checked.
 func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 	name := call.Func.Name
 	if state.allow != nil && !state.allow(name) {

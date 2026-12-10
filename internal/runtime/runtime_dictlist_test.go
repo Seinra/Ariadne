@@ -36,7 +36,7 @@ func TestRunDictListLenIndexRED(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
@@ -66,7 +66,7 @@ func TestRunCompositeEvalOrder(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
@@ -100,7 +100,7 @@ func TestRunCompositeRenderCanonical(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
@@ -140,7 +140,7 @@ func TestRunDeepEqualMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// f({}) necesita allow para el callee f; el resto corre
 			// con allowAll igual.
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) unexpected error: %v", tc.src, err)
@@ -174,8 +174,8 @@ func TestRunIndexLenFailClosed(t *testing.T) {
 		{name: "len int", src: `len(1)`, allow: allowAll, wantRule: runtime.RuleTypeError, wantIn: "len"},
 		{name: "len bool", src: `len(true)`, allow: allowAll, wantRule: runtime.RuleTypeError, wantIn: "len"},
 		{name: "len nil", src: `len(nil)`, allow: allowAll, wantRule: runtime.RuleTypeError, wantIn: "len"},
-		{name: "len arity zero", src: `len()`, allow: allowAll, wantRule: runtime.RuleTypeError, wantIn: "len"},
-		{name: "len arity two", src: `len("a", "b")`, allow: allowAll, wantRule: runtime.RuleTypeError, wantIn: "len"},
+		{name: "len arity zero", src: `len()`, allow: allowAll, wantRule: checker.RuleArityMismatch, wantIn: "len"},
+		{name: "len arity two", src: `len("a", "b")`, allow: allowAll, wantRule: checker.RuleArityMismatch, wantIn: "len"},
 		{name: "len denied", src: `len("hi")`, allow: denyAll, wantRule: checker.RuleUnboundCallable, wantIn: "len"},
 		{name: "len unbound arg", src: `len(x)`, allow: allowAll, wantRule: checker.RuleUndefinedName, wantIn: "x"},
 		{name: "for over list", src: `{ for i in [1, 2] { i } }`, allow: allowAll, wantRule: runtime.RuleNotIterable, wantIn: "int"},
@@ -183,7 +183,7 @@ func TestRunIndexLenFailClosed(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), tc.allow,
+			_, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: tc.allow},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err == nil {
 				t.Fatalf("Run(%q) = nil error, want rule %q", tc.src, tc.wantRule)
@@ -220,7 +220,7 @@ func TestRunCompositeStepsExactBoundary(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: tc.exactSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) with %d steps unexpected error: %v", tc.src, tc.exactSteps, err)
@@ -228,7 +228,7 @@ func TestRunCompositeStepsExactBoundary(t *testing.T) {
 			if !reflect.DeepEqual(res.Value, tc.want) {
 				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, res.Value, tc.want)
 			}
-			_, _, err = runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			_, _, err = runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: tc.exactSteps - 1, Mem: ampleMem, Out: ampleOut})
 			if ruleOf(err) != budget.RuleStepsExceeded {
 				t.Fatalf("Run(%q) with %d steps rule = %q, want %q (err: %v)",
@@ -258,7 +258,7 @@ func TestRunCompositeMemExactBoundaries(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) with %d bytes unexpected error: %v", tc.src, tc.exactMem, err)
@@ -269,7 +269,7 @@ func TestRunCompositeMemExactBoundaries(t *testing.T) {
 			if tc.exactMem == 0 {
 				return // sin off-by-one: 0 ya es el piso fail-closed.
 			}
-			_, _, err = runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			_, _, err = runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem - 1, Out: ampleOut})
 			if ruleOf(err) != budget.RuleMemExceeded {
 				t.Fatalf("Run(%q) with %d bytes rule = %q, want %q (err: %v)",
@@ -300,12 +300,12 @@ var dictListFuzzSeeds = []struct {
 func TestRunDictListSeedsPinnedAsUnit(t *testing.T) {
 	for _, seed := range dictListFuzzSeeds {
 		t.Run(seed.name, func(t *testing.T) {
-			_, _, err := runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), allowAll,
+			_, _, err := runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("seed %q unexpected error: %v", seed.name, err)
 			}
-			_, _, err = runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), allowAll,
+			_, _, err = runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: 0, Out: ampleOut})
 			if ruleOf(err) != budget.RuleMemExceeded {
 				t.Fatalf("seed %q with Mem:0 rule = %q, want %q (err: %v)",
@@ -344,7 +344,7 @@ func TestRunIndexMessagesByteExact(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			_, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err == nil {
 				t.Fatalf("Run(%q) = nil error, want type-error", tc.src)

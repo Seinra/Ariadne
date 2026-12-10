@@ -25,7 +25,7 @@ func mustParse(t *testing.T, src string) *parser.Program {
 func mustCheckError(t *testing.T, src string, allow func(name string) bool) *checker.Error {
 	t.Helper()
 	prog := mustParse(t, src)
-	err := checker.Check(prog, allow)
+	err := checker.Check(prog, checker.Host{Allow: allow})
 	if err == nil {
 		t.Fatalf("Check(%q) = nil, want *checker.Error", src)
 	}
@@ -79,13 +79,6 @@ func TestCheckRejectsUnlistedCallee(t *testing.T) {
 	}
 	if !strings.Contains(checkErr.Msg, "f") {
 		t.Fatalf("msg = %q, want it to name the tool %q", checkErr.Msg, "f")
-	}
-}
-
-func TestCheckNilAllowMeansAllowAll(t *testing.T) {
-	prog := mustParse(t, "f(1)")
-	if err := checker.Check(prog, nil); err != nil {
-		t.Fatalf("Check with nil allow = %v, want nil", err)
 	}
 }
 
@@ -147,7 +140,7 @@ func TestCheckAcceptsWellScopedPrograms(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			prog := mustParse(t, tc.src)
-			if err := checker.Check(prog, nil); err != nil {
+			if err := checker.Check(prog, checker.Host{}); err != nil {
 				t.Fatalf("Check(%q) = %v, want nil", tc.src, err)
 			}
 		})
@@ -295,7 +288,7 @@ func TestCheckForNestingAccepts(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			prog := mustParse(t, tc.src)
-			if err := checker.Check(prog, nil); err != nil {
+			if err := checker.Check(prog, checker.Host{}); err != nil {
 				t.Fatalf("Check(%q) = %v, want nil", tc.src, err)
 			}
 		})

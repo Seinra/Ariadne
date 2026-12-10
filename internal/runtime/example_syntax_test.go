@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/Seinra/ariadne/internal/budget"
+	"github.com/Seinra/ariadne/internal/checker"
 	"github.com/Seinra/ariadne/internal/parser"
 	"github.com/Seinra/ariadne/internal/runtime"
 )
@@ -14,12 +15,12 @@ import (
 // implementation. They pin the happy path only; boundaries and
 // refusals live in the table tests.
 
-func runSrc(src string, allow func(string) bool, limit budget.Budget) (runtime.Result, string, error) {
+func runSrc(src string, host checker.Host, limit budget.Budget) (runtime.Result, string, error) {
 	prog, err := parser.Parse(src)
 	if err != nil {
 		return runtime.Result{}, "", err
 	}
-	res, tr, err := runtime.Run(context.Background(), src, prog, allow, limit)
+	res, tr, err := runtime.Run(context.Background(), src, prog, host, limit)
 	if err != nil {
 		return runtime.Result{}, "", err
 	}
@@ -29,7 +30,7 @@ func runSrc(src string, allow func(string) bool, limit budget.Budget) (runtime.R
 // ExampleRun_helloWorld evaluates a lone string: no prints, so the
 // emission is just the rendered final value.
 func ExampleRun_helloWorld() {
-	res, outcome, err := runSrc(`{ "hi" }`, allowAll,
+	res, outcome, err := runSrc(`{ "hi" }`, checker.Host{Allow: allowAll},
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err != nil {
 		fmt.Println("error:", err)
@@ -43,7 +44,7 @@ func ExampleRun_helloWorld() {
 // print emits it. The emission joins prints with the rendered final
 // value (here nil), with no separators.
 func ExampleRun_composeFilter() {
-	res, outcome, err := runSrc(`{ print(len([10, 20])) }`, allowAll,
+	res, outcome, err := runSrc(`{ print(len([10, 20])) }`, checker.Host{Allow: allowAll},
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err != nil {
 		fmt.Println("error:", err)
@@ -57,7 +58,7 @@ func ExampleRun_composeFilter() {
 // program: the run aborts with the typed rule and the trace carries
 // the stopping outcome with the steps consumed so far.
 func ExampleRun_budgetFailClosed() {
-	_, _, err := runSrc("1 + 1", allowAll,
+	_, _, err := runSrc("1 + 1", checker.Host{Allow: allowAll},
 		budget.Budget{Steps: 3, Mem: ampleMem, Out: ampleOut})
 	fmt.Println(err)
 	// The 4th charge is the right operand at offset 4: Program(1) +
@@ -74,12 +75,12 @@ func ExampleRun_traceCite() {
 		fmt.Println("parse error:", err)
 		return
 	}
-	_, first, err := runtime.Run(context.Background(), "1 + 1", prog, allowAll, limit)
+	_, first, err := runtime.Run(context.Background(), "1 + 1", prog, checker.Host{Allow: allowAll}, limit)
 	if err != nil {
 		fmt.Println("error:", err)
 		return
 	}
-	_, second, err := runtime.Run(context.Background(), "1 + 1", prog, allowAll, limit)
+	_, second, err := runtime.Run(context.Background(), "1 + 1", prog, checker.Host{Allow: allowAll}, limit)
 	if err != nil {
 		fmt.Println("error:", err)
 		return
