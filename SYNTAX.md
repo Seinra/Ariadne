@@ -6,7 +6,7 @@ Zero-CGO, single binary, deterministic. If it compiles, it runs.
 
 ```go
 prog, _ := parser.Parse(`{ "hi" }`)
-res, tr, _ := runtime.Run(ctx, `{ "hi" }`, prog, allow, limit)
+res, tr, _ := runtime.Run(ctx, `{ "hi" }`, prog, host, limit)
 // res.Output == "hi", res.Truncated == false
 // tr.ID() cites this exact execution; tr.Outcome == "ok"
 ```
@@ -40,9 +40,9 @@ Prereqs: Go 1.27.3, `CGO_ENABLED=0`, module `github.com/Seinra/ariadne`.
 | Block | `{ stmt1 stmt2 }` | Value is the last statement |
 | `if` | `if cond { }` (cond must be Bool) | No else; yields nil when skipped |
 | `for` | `for x in N { }` | `N` is an int, range `0..n-1`; block-only; `n<=0` runs zero times |
-| Call | `name(args)` | Checked against the allow hook, evaluated left to right |
-| `print(x)` | 1 arg, yields nil | Appends the rendered arg to the output sink |
-| `len(x)` | 1 arg | Length of list/string, key count of dict |
+| Call | `name(args)` | Arity/types checked against the host registry (`Host{Sigs}`); unlisted callees stay allow-gated, evaluated left to right |
+| `print(x)` | 1 arg (checker-pinned builtin), yields nil | Appends the rendered arg to the output sink |
+| `len(x)` | 1 arg (checker-pinned builtin) | Length of list/string, key count of dict |
 | Index | `a[i]`, `a["k"]` | Lists/strings by int (bytes; negatives rejected); dicts by string key |
 | `==`, `!=` | Deep equality | By value, including lists and dicts |
 | Arithmetic | `+ - * / %`, comparisons, `&& \|\|` `!` | `&&`/`\|\|` short-circuit; `/` by zero is a typed error |
@@ -65,6 +65,7 @@ evaluation faults from the runtime — distinguishable with `errors.As`.
 | --- | --- | --- |
 | `undefined-name` | Unknown identifier | Check |
 | `unbound-callable` | Callee not in the allow hook | Check + eval |
+| `arity-mismatch` | Arg count outside the registered `Sig` range (or ≠1 for `len`/`print`) | Check |
 | `out-of-scope` | `for`-var used outside its body, or shadowed outer binding | Check |
 | `steps-exceeded` | Step quota spent (`limit` steps) | Budget |
 | `mem-exceeded` | Byte quota spent (`limit` bytes, `need` bytes) | Budget |
@@ -72,7 +73,7 @@ evaluation faults from the runtime — distinguishable with `errors.As`.
 | `cancelled` | Context done (beats every quota) | Budget |
 | `not-iterable` | `for` over a non-int | Eval |
 | `condition-not-bool` | `if` over a non-bool | Eval |
-| `type-error` | Wrong-type operation (bad index, key, arity, operand) | Eval |
+| `type-error` | Wrong-type operation (bad index, key, operand; statically known host-arg of the wrong `Sig` type) | Check + eval |
 | `division-by-zero` | `/` or `%` by zero | Eval |
 | `int-out-of-range` | Literal outside int64 | Eval |
 
@@ -122,12 +123,24 @@ encoding: the same source under the same limit always yields the
 identical trace (replay is byte-comparable). Wall-clock never enters
 it — timeouts surface as `cancelled`, never as bytes.
 
+## Host registry
+
+One `Host` per execution (no globals): `Allow` gates callees (nil opens
+all), `Sigs` carries static signatures (`Sig{Params}`, `Param{Name,
+Type, Required}` with types `int str bool nil list dict float any`;
+`float` is unpassable). Arity is the range `[requiredCount, totalCount]`;
+only fully-known argument types are checked (literals, `for`-bound idents
+as `int`, calls as `nil` except `len` as `int` — the rest skips, never a
+false positive). A callee with no entry stays a runtime gate (allow
+decides). No dispatch: an allowed call yields `nil` (S5-exec parked).
+`len`/`print` pin arity 1 as language builtins, outside the registry.
+
 ## Astrin compatibility
 
 | Astrin usage | In Ariadne | Notes |
 | --- | --- | --- |
 | `print(x)` | Runs | Sink + Tijera + Out quota |
-| `tools.*` allowed | Runs, yields nil | No provider dispatch yet (S5) |
+| `tools.*` allowed | Runs, yields nil | Registry entry optional (arity/types checked when present); no provider dispatch yet (S5) |
 | `tools.*` denied | Typed reject `unbound-callable` | Check + eval double-gate |
 | `len(x)`, indexing, dict/list literals | Runs | Since 0.1.0 surface |
 | Comprehensions, `def`, `range`, `import`, `=` | Typed reject | Reserved or unsupported-node |
@@ -141,7 +154,7 @@ it — timeouts surface as `cancelled`, never as bytes.
 - *Fail-closed*: breach aborts with rule + limit + bytes, no partial output.
 - *Tijera*: the 16 KiB emission cap with its verbatim marker.
 - *Trace*: the citable per-run artifact; *receipts* quote its ID.
-- *Allow hook*: `func(tool string) bool` gating calls; nil opens all.
+- *Allow hook*: `Host.Allow func(tool string) bool` gating calls; nil opens all. *Registry*: `Host{Sigs map[string]Sig}` with `Sig{Params}` — see Host registry above.
 
 ## Checklist
 

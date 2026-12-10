@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Seinra/ariadne/internal/budget"
+	"github.com/Seinra/ariadne/internal/checker"
 	"github.com/Seinra/ariadne/internal/parser"
 	"github.com/Seinra/ariadne/internal/runtime"
 )
@@ -50,7 +51,7 @@ func TestRunMemExactBoundaries(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("Run(%q) with %d bytes unexpected error: %v", tc.src, tc.exactMem, err)
@@ -58,7 +59,7 @@ func TestRunMemExactBoundaries(t *testing.T) {
 			if res.Value != tc.want {
 				t.Fatalf("Run(%q) = %#v, want %#v", tc.src, res.Value, tc.want)
 			}
-			_, _, err = runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			_, _, err = runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: tc.exactMem - 1, Out: ampleOut})
 			var memErr *budget.Error
 			if !errors.As(err, &memErr) {
@@ -83,7 +84,7 @@ func TestRunMemPrecedence(t *testing.T) {
 	// Mem beats steps: the single step covers Program, so the IntLit
 	// alloc is the breach that aborts the run (both quotas blown, mem
 	// reported).
-	_, _, err := runtime.Run(context.Background(), "1", mustParse(t, "1"), allowAll,
+	_, _, err := runtime.Run(context.Background(), "1", mustParse(t, "1"), checker.Host{Allow: allowAll},
 		budget.Budget{Steps: 1, Mem: 0, Out: ampleOut})
 	if ruleOf(err) != budget.RuleMemExceeded {
 		t.Fatalf("mem+steps exhausted rule = %q, want %q (err: %v)",
@@ -93,7 +94,7 @@ func TestRunMemPrecedence(t *testing.T) {
 	// external cancel still wins.
 	cancelled, stop := context.WithCancel(context.Background())
 	stop()
-	_, _, err = runtime.Run(cancelled, "1", mustParse(t, "1"), allowAll,
+	_, _, err = runtime.Run(cancelled, "1", mustParse(t, "1"), checker.Host{Allow: allowAll},
 		budget.Budget{})
 	if ruleOf(err) != budget.RuleCancelled {
 		t.Fatalf("cancel+quotas blown rule = %q, want %q (err: %v)",
@@ -104,7 +105,7 @@ func TestRunMemPrecedence(t *testing.T) {
 func TestRunMemSeedsFailClosedOnTinyMem(t *testing.T) {
 	for _, seed := range memFuzzSeeds {
 		t.Run(seed.name, func(t *testing.T) {
-			_, _, err := runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), allowAll,
+			_, _, err := runtime.Run(context.Background(), seed.src, mustParse(t, seed.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: 64, Out: ampleOut})
 			if ruleOf(err) != budget.RuleMemExceeded {
 				t.Fatalf("seed %q with 64 bytes rule = %q, want %q (err: %v)",
@@ -126,7 +127,7 @@ func TestRunMemSeedsSucceedOnAmpleMem(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), allowAll,
+			res, _, err := runtime.Run(context.Background(), tc.src, mustParse(t, tc.src), checker.Host{Allow: allowAll},
 				budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 			if err != nil {
 				t.Fatalf("seed %q unexpected error: %v", tc.name, err)
@@ -149,8 +150,8 @@ func FuzzRunMem(f *testing.F) {
 			t.Skip("unparsable input")
 		}
 		limit := budget.Budget{Steps: 100000, Mem: 1 << 20, Out: 1 << 20}
-		first, _, firstErr := runtime.Run(context.Background(), src, prog, allowAll, limit)
-		second, _, secondErr := runtime.Run(context.Background(), src, prog, allowAll, limit)
+		first, _, firstErr := runtime.Run(context.Background(), src, prog, checker.Host{Allow: allowAll}, limit)
+		second, _, secondErr := runtime.Run(context.Background(), src, prog, checker.Host{Allow: allowAll}, limit)
 		if resultKey(first, firstErr) != resultKey(second, secondErr) {
 			t.Fatalf("non-deterministic run of %q: %#v/%v vs %#v/%v",
 				src, first, firstErr, second, secondErr)
@@ -162,7 +163,7 @@ func FuzzRunMem(f *testing.F) {
 		}
 		// Tiny mem must stay typed too: mem-exceeded or a prior typed
 		// refusal, never a panic or a raw error.
-		_, _, tinyErr := runtime.Run(context.Background(), src, prog, allowAll,
+		_, _, tinyErr := runtime.Run(context.Background(), src, prog, checker.Host{Allow: allowAll},
 			budget.Budget{Steps: 100000, Mem: 0})
 		if tinyErr != nil && ruleOf(tinyErr) == "" {
 			t.Fatalf("untyped error under Mem:0 for %q: %T %v", src, tinyErr, tinyErr)

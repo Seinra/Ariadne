@@ -18,7 +18,7 @@ func TestCheckListDictIndexPassthrough(t *testing.T) {
 		`{ for x in 2 { {"k": x} } }`,
 	} {
 		prog := mustParse(t, src)
-		if err := checker.Check(prog, nil); err != nil {
+		if err := checker.Check(prog, checker.Host{}); err != nil {
 			t.Fatalf("Check(%q) = %v, want nil (passthrough)", src, err)
 		}
 	}
@@ -41,7 +41,7 @@ func TestCheckCompositeScope(t *testing.T) {
 		`{ for a in 2 { for b in a { [a, b] } } }`,
 	} {
 		prog := mustParse(t, src)
-		if err := checker.Check(prog, nil); err != nil {
+		if err := checker.Check(prog, checker.Host{}); err != nil {
 			t.Fatalf("Check(%q) = %v, want nil", src, err)
 		}
 	}
@@ -79,19 +79,29 @@ func TestCheckCompositeFirstFaultOrder(t *testing.T) {
 }
 
 func TestCheckLenGateMirrorsPrint(t *testing.T) {
-	// len es callee como cualquier otro: deny → unbound-callable en
-	// el Func span; aridad queda para runtime (gap L19).
+	// T14: len/print son builtins del lenguaje — deny frena en el gate
+	// (unbound-callable en el Func span, la puerta va primero) y su
+	// aridad 1 vive en el checker, ya no solo en runtime.
 	checkErr := mustCheckError(t, `len("hi")`, denyAll)
 	if checkErr.Rule != checker.RuleUnboundCallable {
 		t.Fatalf("rule = %q, want %q", checkErr.Rule, checker.RuleUnboundCallable)
 	}
-	prog := mustParse(t, `len("hi")`)
-	if err := checker.Check(prog, allowAll); err != nil {
-		t.Fatalf("Check len allowAll = %v, want nil", err)
+	host := checker.Host{Allow: allowAll}
+	for _, src := range []string{`len("hi")`, `print(1)`} {
+		prog := mustParse(t, src)
+		if err := checker.Check(prog, host); err != nil {
+			t.Fatalf("Check(%q) = %v, want nil", src, err)
+		}
 	}
-	// len(x, y) pasa el checker aunque la aridad falle en runtime.
-	prog = mustParse(t, `len("a", "b")`)
-	if err := checker.Check(prog, allowAll); err != nil {
-		t.Fatalf("Check len/2 = %v, want nil (arity is runtime-owned)", err)
+	for _, src := range []string{`len()`, `len("a", "b")`, `print()`, `print(1, 2)`} {
+		prog := mustParse(t, src)
+		err := checker.Check(prog, host)
+		arityErr, ok := err.(*checker.Error)
+		if !ok {
+			t.Fatalf("Check(%q) error type = %T, want *checker.Error", src, err)
+		}
+		if arityErr.Rule != checker.RuleArityMismatch {
+			t.Fatalf("Check(%q) rule = %q, want %q", src, arityErr.Rule, checker.RuleArityMismatch)
+		}
 	}
 }

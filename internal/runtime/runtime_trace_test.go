@@ -10,6 +10,7 @@ import (
 
 	"github.com/Seinra/ariadne/internal/ary"
 	"github.com/Seinra/ariadne/internal/budget"
+	"github.com/Seinra/ariadne/internal/checker"
 	"github.com/Seinra/ariadne/internal/runtime"
 	"github.com/Seinra/ariadne/internal/trace"
 )
@@ -21,7 +22,7 @@ import (
 // (Program+Binary+2 IntLit), 16 mem bytes (8+8), 1 out byte ("2").
 func TestRunEmitsTraceOnSuccess(t *testing.T) {
 	const src = "1 + 1"
-	res, tr, err := runtime.Run(context.Background(), src, mustParse(t, src), allowAll,
+	res, tr, err := runtime.Run(context.Background(), src, mustParse(t, src), checker.Host{Allow: allowAll},
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err != nil {
 		t.Fatalf("Run unexpected error: %v", err)
@@ -59,11 +60,11 @@ func TestRunEmitsTraceOnSuccess(t *testing.T) {
 func TestRunTraceReplayIdentical(t *testing.T) {
 	const src = "{ for i in 3 { print(i) } }"
 	limit := budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut}
-	_, first, err := runtime.Run(context.Background(), src, mustParse(t, src), allowAll, limit)
+	_, first, err := runtime.Run(context.Background(), src, mustParse(t, src), checker.Host{Allow: allowAll}, limit)
 	if err != nil {
 		t.Fatalf("first Run unexpected error: %v", err)
 	}
-	_, second, err := runtime.Run(context.Background(), src, mustParse(t, src), allowAll, limit)
+	_, second, err := runtime.Run(context.Background(), src, mustParse(t, src), checker.Host{Allow: allowAll}, limit)
 	if err != nil {
 		t.Fatalf("second Run unexpected error: %v", err)
 	}
@@ -82,11 +83,11 @@ func TestRunTraceExcludesWall(t *testing.T) {
 	const src = "1 + 1"
 	plain := budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut}
 	timed := budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut, Wall: time.Minute}
-	_, without, err := runtime.Run(context.Background(), src, mustParse(t, src), allowAll, plain)
+	_, without, err := runtime.Run(context.Background(), src, mustParse(t, src), checker.Host{Allow: allowAll}, plain)
 	if err != nil {
 		t.Fatalf("Run without wall unexpected error: %v", err)
 	}
-	_, with, err := runtime.Run(context.Background(), src, mustParse(t, src), allowAll, timed)
+	_, with, err := runtime.Run(context.Background(), src, mustParse(t, src), checker.Host{Allow: allowAll}, timed)
 	if err != nil {
 		t.Fatalf("Run with wall unexpected error: %v", err)
 	}
@@ -100,7 +101,7 @@ func TestRunTraceExcludesWall(t *testing.T) {
 // emission stays empty, consumed quotas freeze at the breach.
 func TestRunTraceFailureCarriesRule(t *testing.T) {
 	// Pre-flight refusal: checker stops it before any quota moves.
-	_, tr, err := runtime.Run(context.Background(), "x", mustParse(t, "x"), allowAll,
+	_, tr, err := runtime.Run(context.Background(), "x", mustParse(t, "x"), checker.Host{Allow: allowAll},
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err == nil {
 		t.Fatalf("Run(x) expected undefined-name, got nil error")
@@ -115,7 +116,7 @@ func TestRunTraceFailureCarriesRule(t *testing.T) {
 		t.Fatalf("trace outcome %q disagrees with error rule %q", tr.Outcome, ruleOf(err))
 	}
 	// Mid-eval refusal: steps trip with consumption recorded.
-	_, tr2, err := runtime.Run(context.Background(), "1 + 1", mustParse(t, "1 + 1"), allowAll,
+	_, tr2, err := runtime.Run(context.Background(), "1 + 1", mustParse(t, "1 + 1"), checker.Host{Allow: allowAll},
 		budget.Budget{Steps: 2, Mem: ampleMem, Out: ampleOut})
 	if err == nil {
 		t.Fatalf("Run with 2 steps expected steps-exceeded, got nil error")
@@ -128,18 +129,19 @@ func TestRunTraceFailureCarriesRule(t *testing.T) {
 	}
 }
 
-// TestRunTraceRuntimeRuleOutcome pins the *runtime.Error path of
-// outcomeOf at trace level: print() with zero args is a type error,
-// so the trace carries rule type-error with empty emission.
-func TestRunTraceRuntimeRuleOutcome(t *testing.T) {
+// TestRunTraceArityRuleOutcome pins the checker-owned arity path at
+// trace level: print() with zero args is an arity-mismatch from
+// pre-flight (T14 moved builtin arity out of eval), so the trace
+// carries rule arity-mismatch with empty emission.
+func TestRunTraceArityRuleOutcome(t *testing.T) {
 	const src = `print()`
-	_, tr, err := runtime.Run(context.Background(), src, mustParse(t, src), allowAll,
+	_, tr, err := runtime.Run(context.Background(), src, mustParse(t, src), checker.Host{Allow: allowAll},
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err == nil {
-		t.Fatalf("Run(%q) expected type-error, got nil error", src)
+		t.Fatalf("Run(%q) expected arity-mismatch, got nil error", src)
 	}
-	if tr.Outcome != "type-error" {
-		t.Fatalf("Outcome = %q, want type-error", tr.Outcome)
+	if tr.Outcome != "arity-mismatch" {
+		t.Fatalf("Outcome = %q, want arity-mismatch", tr.Outcome)
 	}
 	if tr.Output != "" {
 		t.Fatalf("failed run must emit nothing, got %q", tr.Output)
@@ -152,7 +154,7 @@ func TestRunTraceRuntimeRuleOutcome(t *testing.T) {
 // TestRunNilProgramTrace pins the R3-002 boundary at trace level: a
 // nil program yields Nil with an ok trace and zero consumption.
 func TestRunNilProgramTrace(t *testing.T) {
-	res, tr, err := runtime.Run(context.Background(), "", nil, allowAll,
+	res, tr, err := runtime.Run(context.Background(), "", nil, checker.Host{Allow: allowAll},
 		budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
 	if err != nil {
 		t.Fatalf("Run(nil) unexpected error: %v", err)
