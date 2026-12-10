@@ -27,7 +27,7 @@ func mustBudgetError(t *testing.T, err error) *budget.Error {
 
 func TestTrackerExactStepsBoundary(t *testing.T) {
 	// Two nodes charged: the third Step must fail closed.
-	tracker := budget.New(budget.Budget{Steps: 2})
+	tracker := budget.New(budget.Budget{Steps: 2}, "")
 	if err := tracker.Step(context.Background(), testSpan()); err != nil {
 		t.Fatalf("step 1 unexpected error: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestTrackerExactStepsBoundary(t *testing.T) {
 }
 
 func TestTrackerZeroBudgetFailsClosed(t *testing.T) {
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	failErr := mustBudgetError(t, tracker.Step(context.Background(), testSpan()))
 	if failErr.Rule != budget.RuleStepsExceeded {
 		t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleStepsExceeded)
@@ -75,7 +75,7 @@ func TestTrackerCancelledContext(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			tracker := budget.New(budget.Budget{Steps: 100})
+			tracker := budget.New(budget.Budget{Steps: 100}, "")
 			failErr := mustBudgetError(t, tracker.Step(tc.ctxOf(), testSpan()))
 			if failErr.Rule != budget.RuleCancelled {
 				t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleCancelled)
@@ -91,7 +91,7 @@ func TestTrackerCancelBeatsSteps(t *testing.T) {
 	// Both bounds blown: the external cancel wins (documented precedence).
 	ended, stop := context.WithCancel(context.Background())
 	stop()
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	failErr := mustBudgetError(t, tracker.Step(ended, testSpan()))
 	if failErr.Rule != budget.RuleCancelled {
 		t.Fatalf("rule = %q, want %q (cancel precedes steps)", failErr.Rule, budget.RuleCancelled)
@@ -102,7 +102,7 @@ func TestTrackerMemChargedThroughAlloc(t *testing.T) {
 	// T8 reason: Mem is no longer ignored — New stores the Mem quota
 	// and Alloc spends it fail-closed. This replaces the T7
 	// TestTrackerIgnoresMemAndOut premise that Mem rides along.
-	tracker := budget.New(budget.Budget{Steps: 1, Mem: 8})
+	tracker := budget.New(budget.Budget{Steps: 1, Mem: 8}, "")
 	if err := tracker.Step(context.Background(), testSpan()); err != nil {
 		t.Fatalf("step 1 unexpected error: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestTrackerMemChargedThroughAlloc(t *testing.T) {
 
 func TestTrackerAllocExactBoundary(t *testing.T) {
 	// 8 of 8 bytes spend clean; the 9th fails closed.
-	tracker := budget.New(budget.Budget{Steps: 2, Mem: 8})
+	tracker := budget.New(budget.Budget{Steps: 2, Mem: 8}, "")
 	if err := tracker.Alloc(context.Background(), testSpan(), 8); err != nil {
 		t.Fatalf("alloc 8 unexpected error: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestTrackerAllocExactBoundary(t *testing.T) {
 }
 
 func TestTrackerAllocZeroBudgetFailsClosed(t *testing.T) {
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	failErr := mustBudgetError(t, tracker.Alloc(context.Background(), testSpan(), 1))
 	if failErr.Rule != budget.RuleMemExceeded {
 		t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleMemExceeded)
@@ -158,7 +158,7 @@ func TestTrackerAllocZeroBudgetFailsClosed(t *testing.T) {
 func TestTrackerAllocZeroBytesSucceeds(t *testing.T) {
 	// Nil costs 0 bytes: a zero charge never breaches, even on an
 	// exhausted quota.
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	if err := tracker.Alloc(context.Background(), testSpan(), 0); err != nil {
 		t.Fatalf("alloc 0 unexpected error: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestTrackerAllocZeroBytesSucceeds(t *testing.T) {
 func TestTrackerAllocNegativeFailsClosed(t *testing.T) {
 	// A negative charge is a caller bug: refuse, never credit. The
 	// refusal names the caller bug, never exhaustion.
-	tracker := budget.New(budget.Budget{Steps: 10, Mem: 1024})
+	tracker := budget.New(budget.Budget{Steps: 10, Mem: 1024}, "")
 	failErr := mustBudgetError(t, tracker.Alloc(context.Background(), testSpan(), -1))
 	if failErr.Rule != budget.RuleMemExceeded {
 		t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleMemExceeded)
@@ -185,7 +185,7 @@ func TestTrackerAllocCancelBeatsMem(t *testing.T) {
 	// precedence cancel > mem), mirroring TestTrackerCancelBeatsSteps.
 	ended, stop := context.WithCancel(context.Background())
 	stop()
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	failErr := mustBudgetError(t, tracker.Alloc(ended, testSpan(), 1))
 	if failErr.Rule != budget.RuleCancelled {
 		t.Fatalf("rule = %q, want %q (cancel precedes mem)", failErr.Rule, budget.RuleCancelled)

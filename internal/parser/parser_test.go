@@ -538,7 +538,7 @@ func TestParsePassesLexerErrorsThrough(t *testing.T) {
 }
 
 func TestParserErrorAfterBlockCommentNewlines(t *testing.T) {
-	// R2-newline-drift parity: offsetPos must agree with the lexer on
+	// R2-newline-drift parity: LineTable.Resolve must agree with the lexer on
 	// CRLF collapsing and lone-CR breaks after a block comment.
 	// NOTE: the bad token must lex cleanly (`$` would fail in the
 	// lexer as *lexer.Error); `if {` fails in the parser instead.

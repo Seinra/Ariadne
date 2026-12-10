@@ -34,7 +34,7 @@ func TestRenderValueCoversAllKinds(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := renderValue(tc.val, span)
+			got, err := renderValue(tc.val, lexer.NewLineTable(""), span)
 			if err != nil {
 				t.Fatalf("renderValue(%#v) unexpected error: %v", tc.val, err)
 			}
@@ -49,7 +49,7 @@ func TestRenderValueCoversAllKinds(t *testing.T) {
 // an unhandled kind is a typed type-error, never silent text.
 func TestRenderValueUnknownFailsClosed(t *testing.T) {
 	span := lexer.Span{Start: 3, End: 4}
-	_, err := renderValue(fakeValue{}, span)
+	_, err := renderValue(fakeValue{}, lexer.NewLineTable(""), span)
 	if err == nil {
 		t.Fatalf("renderValue(fake) expected type-error, got nil error")
 	}

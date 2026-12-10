@@ -28,16 +28,17 @@
 // allowed call with no registry entry checks its args and yields to
 // the runtime gate (S5-exec parked), never to a provider.
 //
-// Positions are single-line projections (line 1, column offset+1):
-// Check receives the parsed program without source text, so only the
-// byte offset and span locate the fault exactly; offsets stay exact
-// for multi-line programs while line/column project as single-line.
+// Positions are real lines and columns resolved through
+// prog.Source (the shared lexer.LineTable): offsets and spans stay
+// byte-exact on multi-line programs, and line/column name the true
+// line and the byte column from its start.
 //
 // Only the standard library is used.
 package checker
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/Seinra/ariadne/internal/lexer"
 	"github.com/Seinra/ariadne/internal/parser"
@@ -148,11 +149,19 @@ func (e *Error) Error() string {
 }
 
 // Check rejects unbound names and statically misshapen calls in prog,
-// returning nil when prog is clean. A nil Allow inside host permits
-// every callee; a callee with no Sigs entry skips static shape
-// checking. The first fault in source order wins. A nil program
-// checks clean.
+// returning nil when prog is clean. It validates the host registry
+// first (fail-closed on host bugs, before any program check), then
+// walks the program in source order, gating every callee; a callee
+// with no Sigs entry skips static shape checking. The first fault in
+// source order wins. A nil program checks clean.
 func Check(prog *parser.Program, host Host) error {
+	lines, span := lexer.NewLineTable(""), lexer.Span{}
+	if prog != nil {
+		lines, span = lexer.NewLineTable(prog.Source), prog.Span
+	}
+	if err := validateRegistry(host, lines, span); err != nil {
+		return err
+	}
 	if prog == nil {
 		return nil
 	}
@@ -160,6 +169,7 @@ func Check(prog *parser.Program, host Host) error {
 		bound:    make(map[string]bool),
 		declared: make(map[string]bool),
 		host:     host,
+		lines:    lines,
 	}
 	for _, stmt := range prog.Stmts {
 		if err := scope.checkNode(stmt); err != nil {
@@ -169,23 +179,60 @@ func Check(prog *parser.Program, host Host) error {
 	return nil
 }
 
+// validateRegistry fails closed on a host bug before any program
+// check runs (R2-002): a Sig whose params interleave an optional
+// before a required one has no well-defined arity range (minArgs
+// counts leading required params), so the registry itself is refused with
+// rule arity-mismatch naming the Sig and both params. Keys walk in
+// sorted order so two bad Sigs always report the same one first.
+func validateRegistry(host Host, lines lexer.LineTable, span lexer.Span) error {
+	names := make([]string, 0, len(host.Sigs))
+	for name := range host.Sigs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		var optional string
+		seenOptional := false
+		for _, param := range host.Sigs[name].Params {
+			if !param.Required {
+				if !seenOptional {
+					optional, seenOptional = param.Name, true
+				}
+				continue
+			}
+			if seenOptional {
+				return &Error{
+					Rule: RuleArityMismatch,
+					Msg:  fmt.Sprintf("invalid registry: sig %q places required param %q after optional param %q", name, param.Name, optional),
+					Pos:  lines.Resolve(span.Start),
+					Span: span,
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // scope tracks live for-bindings (bound) plus every for name declared
 // so far (declared) to tell use-outside-body (out-of-scope) apart from
-// never-bound (undefined-name). host is the per-execution registry.
+// never-bound (undefined-name). host is the per-execution registry;
+// lines resolves every position through prog.Source.
 type scope struct {
 	bound    map[string]bool
 	declared map[string]bool
 	host     Host
+	lines    lexer.LineTable
 }
 
-// spanPos projects a byte span to its error position. Only the offset
-// is exact without source text; line/column assume single-line input.
-func spanPos(span lexer.Span) lexer.Pos {
-	return lexer.Pos{Offset: span.Start, Line: 1, Column: span.Start + 1}
+// spanPos resolves a byte span through the parsed source: the
+// single shared projection every Check refusal uses.
+func (s *scope) spanPos(span lexer.Span) lexer.Pos {
+	return s.lines.Resolve(span.Start)
 }
 
 func (s *scope) fail(rule, msg string, span lexer.Span) *Error {
-	return &Error{Rule: rule, Msg: msg, Pos: spanPos(span), Span: span}
+	return &Error{Rule: rule, Msg: msg, Pos: s.spanPos(span), Span: span}
 }
 
 // checkNode is the generic node visitor for both statement and

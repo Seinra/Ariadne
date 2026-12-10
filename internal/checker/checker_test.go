@@ -161,8 +161,8 @@ func TestCheckIfCondUnboundPinsFirstUse(t *testing.T) {
 }
 
 func TestCheckMultiLineOffsetStaysExact(t *testing.T) {
-	// Offset/Span stay exact on multi-line input even though Pos
-	// projects Line 1 (single-line projection, documented).
+	// Offset/Span stay exact on multi-line input, and Pos now
+	// resolves the real line through the parsed source (T15).
 	checkErr := mustCheckError(t, "{\nfor x in 1 { x }\nx }", nil)
 	if checkErr.Rule != checker.RuleOutOfScope {
 		t.Fatalf("rule = %q, want %q", checkErr.Rule, checker.RuleOutOfScope)
@@ -172,6 +172,9 @@ func TestCheckMultiLineOffsetStaysExact(t *testing.T) {
 	}
 	if checkErr.Span.Start != 19 {
 		t.Fatalf("span start = %d, want 19", checkErr.Span.Start)
+	}
+	if want := (lexer.Pos{Offset: 19, Line: 3, Column: 1}); checkErr.Pos != want {
+		t.Fatalf("pos = %+v, want %+v (real line through the parsed source)", checkErr.Pos, want)
 	}
 }
 
@@ -202,17 +205,20 @@ func TestCheckForIterCheckedBeforeBinding(t *testing.T) {
 
 func TestCheckMultiLineOffsetMatrix(t *testing.T) {
 	// S3 hostile newlines: Span/Offset stay byte-exact while Pos
-	// projects Line 1 (single-line projection, T10 follow-up).
+	// resolves the real line and byte column (T15: no more
+	// single-line projection).
 	tests := []struct {
 		name      string
 		src       string
 		wantStart int
+		wantLine  int
+		wantCol   int
 	}{
-		{name: "crlf pair keeps trailing offset exact", src: "{\r\nfor x in 1 { x }\r\nx }", wantStart: 21},
-		{name: "lf with tab before trailing use", src: "{\nfor x in 1 { x }\n\tx }", wantStart: 20},
-		{name: "tabs on both lines shift trailing use", src: "{\n\tfor x in 1 { x }\n\t\tx }", wantStart: 22},
-		{name: "leading spaces shift trailing use", src: "{  \n  for x in 1 { x }\n  x }", wantStart: 25},
-		{name: "lone cr keeps trailing offset exact", src: "{\rfor x in 1 { x }\rx }", wantStart: 19},
+		{name: "crlf pair keeps trailing offset exact", src: "{\r\nfor x in 1 { x }\r\nx }", wantStart: 21, wantLine: 3, wantCol: 1},
+		{name: "lf with tab before trailing use", src: "{\nfor x in 1 { x }\n\tx }", wantStart: 20, wantLine: 3, wantCol: 2},
+		{name: "tabs on both lines shift trailing use", src: "{\n\tfor x in 1 { x }\n\t\tx }", wantStart: 22, wantLine: 3, wantCol: 3},
+		{name: "leading spaces shift trailing use", src: "{  \n  for x in 1 { x }\n  x }", wantStart: 25, wantLine: 3, wantCol: 3},
+		{name: "lone cr keeps trailing offset exact", src: "{\rfor x in 1 { x }\rx }", wantStart: 19, wantLine: 3, wantCol: 1},
 	}
 	if len(tests) == 0 {
 		t.Fatal("multi-line matrix is empty")
@@ -233,9 +239,9 @@ func TestCheckMultiLineOffsetMatrix(t *testing.T) {
 			if checkErr.Pos.Offset != checkErr.Span.Start {
 				t.Fatalf("offset %d != span start %d", checkErr.Pos.Offset, checkErr.Span.Start)
 			}
-			wantPos := lexer.Pos{Offset: tc.wantStart, Line: 1, Column: tc.wantStart + 1}
+			wantPos := lexer.Pos{Offset: tc.wantStart, Line: tc.wantLine, Column: tc.wantCol}
 			if checkErr.Pos != wantPos {
-				t.Fatalf("pos = %+v, want %+v (Line 1 is the known projection)", checkErr.Pos, wantPos)
+				t.Fatalf("pos = %+v, want %+v (real line, byte column)", checkErr.Pos, wantPos)
 			}
 		})
 	}

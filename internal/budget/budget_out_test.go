@@ -14,7 +14,7 @@ import (
 // emission; a zero charge never breaches.
 
 func TestTrackerOutExactBoundary(t *testing.T) {
-	tracker := budget.New(budget.Budget{Steps: 1, Mem: 1, Out: 8})
+	tracker := budget.New(budget.Budget{Steps: 1, Mem: 1, Out: 8}, "")
 	if err := tracker.AddOut(context.Background(), testSpan(), 8); err != nil {
 		t.Fatalf("addout 8 unexpected error: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestTrackerOutExactBoundary(t *testing.T) {
 }
 
 func TestTrackerOutZeroBudgetFailsClosed(t *testing.T) {
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	failErr := mustBudgetError(t, tracker.AddOut(context.Background(), testSpan(), 1))
 	if failErr.Rule != budget.RuleOutExceeded {
 		t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleOutExceeded)
@@ -50,7 +50,7 @@ func TestTrackerOutZeroBudgetFailsClosed(t *testing.T) {
 func TestTrackerOutZeroBytesSucceeds(t *testing.T) {
 	// A zero charge never breaches, even on an exhausted quota —
 	// mirroring TestTrackerAllocZeroBytesSucceeds.
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	if err := tracker.AddOut(context.Background(), testSpan(), 0); err != nil {
 		t.Fatalf("addout 0 unexpected error: %v", err)
 	}
@@ -59,7 +59,7 @@ func TestTrackerOutZeroBytesSucceeds(t *testing.T) {
 func TestTrackerOutNegativeFailsClosed(t *testing.T) {
 	// A negative charge is a caller bug: refuse, never credit. The
 	// refusal names the caller bug, never exhaustion.
-	tracker := budget.New(budget.Budget{Steps: 10, Mem: 1024, Out: 1024})
+	tracker := budget.New(budget.Budget{Steps: 10, Mem: 1024, Out: 1024}, "")
 	failErr := mustBudgetError(t, tracker.AddOut(context.Background(), testSpan(), -1))
 	if failErr.Rule != budget.RuleOutExceeded {
 		t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleOutExceeded)
@@ -77,7 +77,7 @@ func TestTrackerOutCancelBeatsOut(t *testing.T) {
 	// precedence cancel > mem > steps > out).
 	ended, stop := context.WithCancel(context.Background())
 	stop()
-	tracker := budget.New(budget.Budget{})
+	tracker := budget.New(budget.Budget{}, "")
 	failErr := mustBudgetError(t, tracker.AddOut(ended, testSpan(), 1))
 	if failErr.Rule != budget.RuleCancelled {
 		t.Fatalf("rule = %q, want %q (cancel precedes out)", failErr.Rule, budget.RuleCancelled)
@@ -86,7 +86,7 @@ func TestTrackerOutCancelBeatsOut(t *testing.T) {
 
 func TestTrackerOutIndependentFromStepsMem(t *testing.T) {
 	// Blowing Out leaves Steps and Mem spendable: quotas never cross.
-	tracker := budget.New(budget.Budget{Steps: 5, Mem: 5, Out: 0})
+	tracker := budget.New(budget.Budget{Steps: 5, Mem: 5, Out: 0}, "")
 	failErr := mustBudgetError(t, tracker.AddOut(context.Background(), testSpan(), 1))
 	if failErr.Rule != budget.RuleOutExceeded {
 		t.Fatalf("rule = %q, want %q", failErr.Rule, budget.RuleOutExceeded)
