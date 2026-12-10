@@ -77,17 +77,9 @@ func (e *Error) Error() string {
 		e.Msg, e.Pos.Line, e.Pos.Column, e.Pos.Offset, e.Rule)
 }
 
-// spanPos projects a byte span to its error position. Line/column are
-// a single-line projection (line 1, column offset+1): evaluation holds
-// no source text, so only offset and span are exact — the same
-// projection checker.Check uses.
-func spanPos(span lexer.Span) lexer.Pos {
-	return lexer.Pos{Offset: span.Start, Line: 1, Column: span.Start + 1}
-}
-
-func fail(rule, msg string, span lexer.Span) *Error {
-	return &Error{Rule: rule, Msg: msg, Pos: spanPos(span), Span: span}
-}
+// spanPos-free zone: positions resolve through the machine table
+// (state.fail) or the passed table (renderValue) — the single
+// shared lexer.LineTable both converge to, never a local projection.
 
 // printBuiltin is the single output builtin (T9): print(arg) appends
 // the rendered argument to the sink and yields nil. It is one name,
@@ -149,7 +141,7 @@ type Result struct {
 // `[]` empty); dicts render `{"k": v}` pairs joined with ", "
 // with keys sorted (determinism) and quoted via strconv.Quote
 // (`{}` empty, `{"a": 1}` single). Nested values recurse.
-func renderValue(value Value, span lexer.Span) (string, error) {
+func renderValue(value Value, lines lexer.LineTable, span lexer.Span) (string, error) {
 	switch typed := value.(type) {
 	case Int:
 		return strconv.FormatInt(int64(typed), 10), nil
@@ -165,7 +157,7 @@ func renderValue(value Value, span lexer.Span) (string, error) {
 	case List:
 		parts := make([]string, len(typed))
 		for idx, elem := range typed {
-			rendered, err := renderValue(elem, span)
+			rendered, err := renderValue(elem, lines, span)
 			if err != nil {
 				return "", err
 			}
@@ -180,7 +172,7 @@ func renderValue(value Value, span lexer.Span) (string, error) {
 		sort.Strings(keys)
 		parts := make([]string, 0, len(keys))
 		for _, key := range keys {
-			rendered, err := renderValue(typed[key], span)
+			rendered, err := renderValue(typed[key], lines, span)
 			if err != nil {
 				return "", err
 			}
@@ -192,9 +184,11 @@ func renderValue(value Value, span lexer.Span) (string, error) {
 		// has an explicit case above. A future kind that reaches
 		// here fails closed instead of silently rendering
 		// "unknown", forcing its author to add the case.
-		return "", fail(RuleTypeError,
-			fmt.Sprintf("cannot render value of unhandled type (rule: %s)", RuleTypeError),
-			span)
+		return "", &Error{Rule: RuleTypeError,
+			Msg:  fmt.Sprintf("cannot render value of unhandled type (rule: %s)", RuleTypeError),
+			Pos:  lines.Resolve(span.Start),
+			Span: span,
+		}
 	}
 }
 
@@ -261,7 +255,8 @@ func typeName(value Value) string {
 // machine holds the per-Run evaluation state: the quota tracker,
 // the host Allow gate, the live for-bindings, and the print sink (prints
 // accumulate rendered args in order; the emission joins them with the
-// rendered final value). Evaluation is single-threaded by
+// rendered final value). lines is the shared table over the Run src:
+// every fault resolves through it. Evaluation is single-threaded by
 // construction; the machine is never shared.
 type machine struct {
 	ctx     context.Context
@@ -269,6 +264,14 @@ type machine struct {
 	allow   func(string) bool
 	bound   map[string]Value
 	prints  []string
+	lines   lexer.LineTable
+}
+
+// fail builds a positioned evaluation refusal through the machine
+// table: the single convergence point for runtime faults (budget
+// refusals already carry their own positions from the Tracker).
+func (state *machine) fail(rule, msg string, span lexer.Span) *Error {
+	return &Error{Rule: rule, Msg: msg, Pos: state.lines.Resolve(span.Start), Span: span}
 }
 
 // memCostOf returns the fixed charge for entering node: the value
@@ -364,6 +367,7 @@ func outcomeOf(err error) string {
 // *budget.Error, evaluation faults as *runtime.Error — all
 // S4-shaped and distinguishable.
 func Run(ctx context.Context, src string, prog *parser.Program, host checker.Host, limit budget.Budget) (Result, trace.Trace, error) {
+	lines := lexer.NewLineTable(src)
 	fail := func(res Result, tracker *budget.Tracker, err error) (Result, trace.Trace, error) {
 		var steps int
 		var mem int64
@@ -386,9 +390,10 @@ func Run(ctx context.Context, src string, prog *parser.Program, host checker.Hos
 	}
 	state := &machine{
 		ctx:     ctx,
-		tracker: budget.New(limit),
+		tracker: budget.New(limit, src),
 		allow:   host.Allow,
 		bound:   make(map[string]Value),
+		lines:   lines,
 	}
 	value, err := state.evalProgram(prog)
 	if err != nil {
@@ -402,7 +407,7 @@ func Run(ctx context.Context, src string, prog *parser.Program, host checker.Hos
 	for _, printed := range state.prints {
 		emission.WriteString(printed)
 	}
-	rendered, err := renderValue(value, prog.Span)
+	rendered, err := renderValue(value, lines, prog.Span)
 	if err != nil {
 		return fail(Result{}, state.tracker, err)
 	}
@@ -483,7 +488,7 @@ func (state *machine) evalNode(node parser.Stmt) (Value, error) {
 		// Unreachable today — the switch is exhaustive over the T7
 		// grammar — so a new node errors loudly here instead of
 		// running silently.
-		return nil, fail(RuleUnsupportedNode,
+		return nil, state.fail(RuleUnsupportedNode,
 			fmt.Sprintf("unsupported node %T", node), node.NodeSpan())
 	}
 }
@@ -507,7 +512,7 @@ func (state *machine) evalIf(stmt *parser.IfStmt) (Value, error) {
 	}
 	guard, ok := cond.(Bool)
 	if !ok {
-		return nil, fail(RuleCondNotBool,
+		return nil, state.fail(RuleCondNotBool,
 			fmt.Sprintf("if condition must be bool, got %s (rule: %s)", typeName(cond), RuleCondNotBool),
 			stmt.Cond.NodeSpan())
 	}
@@ -527,7 +532,7 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 	}
 	total, ok := iter.(Int)
 	if !ok {
-		return nil, fail(RuleNotIterable,
+		return nil, state.fail(RuleNotIterable,
 			fmt.Sprintf("for iterable must be int, got %s (rule: %s)", typeName(iter), RuleNotIterable),
 			stmt.Iter.NodeSpan())
 	}
@@ -572,13 +577,13 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 	name := call.Func.Name
 	if state.allow != nil && !state.allow(name) {
-		return nil, fail(RuleUnboundCallable,
+		return nil, state.fail(RuleUnboundCallable,
 			fmt.Sprintf("unbound callable %q (rule: %s)", name, RuleUnboundCallable),
 			call.Func.Span)
 	}
 	if name == printBuiltin {
 		if len(call.Args) != 1 {
-			return nil, fail(RuleTypeError,
+			return nil, state.fail(RuleTypeError,
 				fmt.Sprintf("print needs exactly 1 argument, got %d (rule: %s)", len(call.Args), RuleTypeError),
 				call.Span)
 		}
@@ -586,7 +591,7 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 		if err != nil {
 			return nil, err
 		}
-		text, err := renderValue(rendered, call.Span)
+		text, err := renderValue(rendered, state.lines, call.Span)
 		if err != nil {
 			return nil, err
 		}
@@ -595,7 +600,7 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 	}
 	if name == lenBuiltin {
 		if len(call.Args) != 1 {
-			return nil, fail(RuleTypeError,
+			return nil, state.fail(RuleTypeError,
 				fmt.Sprintf("len needs exactly 1 argument, got %d (rule: %s)", len(call.Args), RuleTypeError),
 				call.Span)
 		}
@@ -611,7 +616,7 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 		case Dict:
 			return Int(len(sized)), nil
 		default:
-			return nil, fail(RuleTypeError,
+			return nil, state.fail(RuleTypeError,
 				fmt.Sprintf("len needs a list, string or dict, got %s (rule: %s)", typeName(operand), RuleTypeError),
 				call.Span)
 		}
@@ -627,7 +632,7 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 func (state *machine) evalIdent(ident *parser.Ident) (Value, error) {
 	value, ok := state.bound[ident.Name]
 	if !ok {
-		return nil, fail(RuleUndefinedName,
+		return nil, state.fail(RuleUndefinedName,
 			fmt.Sprintf("undefined name %q (rule: %s)", ident.Name, RuleUndefinedName),
 			ident.Span)
 	}
@@ -637,7 +642,7 @@ func (state *machine) evalIdent(ident *parser.Ident) (Value, error) {
 func (state *machine) evalInt(lit *parser.IntLit) (Value, error) {
 	number, err := strconv.ParseInt(lit.Value, 10, 64)
 	if err != nil {
-		return nil, fail(RuleIntOutOfRange,
+		return nil, state.fail(RuleIntOutOfRange,
 			fmt.Sprintf("integer %q out of range (rule: %s)", lit.Value, RuleIntOutOfRange),
 			lit.Span)
 	}
@@ -669,7 +674,7 @@ func (state *machine) evalString(lit *parser.StringLit) (Value, error) {
 			// Defensive: the lexer rejects every other escape, so
 			// this arm cites the lexer as its producer and carries
 			// no direct pin.
-			return nil, fail(RuleTypeError,
+			return nil, state.fail(RuleTypeError,
 				fmt.Sprintf("invalid string escape (rule: %s)", RuleTypeError),
 				lit.Span)
 		}
@@ -707,7 +712,7 @@ func (state *machine) evalDict(lit *parser.DictLit) (Value, error) {
 		}
 		name, ok := decoded.(String)
 		if !ok {
-			return nil, fail(RuleTypeError,
+			return nil, state.fail(RuleTypeError,
 				fmt.Sprintf("dict key must decode to string (rule: %s)", RuleTypeError),
 				key.Span)
 		}
@@ -731,8 +736,8 @@ func (state *machine) evalDict(lit *parser.DictLit) (Value, error) {
 // rule, the positioned span, and a message naming the refusal.
 // Callers pass the message without the rule trailer — it is
 // appended here, so wording and span source stay in one place.
-func indexFail(format string, span lexer.Span, args ...any) *Error {
-	return fail(RuleTypeError, fmt.Sprintf(format+" (rule: %s)", append(args, RuleTypeError)...), span)
+func (state *machine) indexFail(format string, span lexer.Span, args ...any) *Error {
+	return state.fail(RuleTypeError, fmt.Sprintf(format+" (rule: %s)", append(args, RuleTypeError)...), span)
 }
 
 func (state *machine) evalIndex(expr *parser.IndexExpr) (Value, error) {
@@ -748,40 +753,40 @@ func (state *machine) evalIndex(expr *parser.IndexExpr) (Value, error) {
 	case List:
 		position, ok := index.(Int)
 		if !ok {
-			return nil, indexFail("list index must be int, got %s", expr.Index.NodeSpan(), typeName(index))
+			return nil, state.indexFail("list index must be int, got %s", expr.Index.NodeSpan(), typeName(index))
 		}
 		if position < 0 {
-			return nil, indexFail("negative list index %d", expr.Index.NodeSpan(), int64(position))
+			return nil, state.indexFail("negative list index %d", expr.Index.NodeSpan(), int64(position))
 		}
 		if int64(position) >= int64(len(typed)) {
-			return nil, indexFail("list index %d out of range (len %d)", expr.Index.NodeSpan(), int64(position), len(typed))
+			return nil, state.indexFail("list index %d out of range (len %d)", expr.Index.NodeSpan(), int64(position), len(typed))
 		}
 		return typed[position], nil
 	case String:
 		position, ok := index.(Int)
 		if !ok {
-			return nil, indexFail("string index must be int, got %s", expr.Index.NodeSpan(), typeName(index))
+			return nil, state.indexFail("string index must be int, got %s", expr.Index.NodeSpan(), typeName(index))
 		}
 		raw := string(typed)
 		if position < 0 {
-			return nil, indexFail("negative string index %d", expr.Index.NodeSpan(), int64(position))
+			return nil, state.indexFail("negative string index %d", expr.Index.NodeSpan(), int64(position))
 		}
 		if int64(position) >= int64(len(raw)) {
-			return nil, indexFail("string index %d out of range (len %d)", expr.Index.NodeSpan(), int64(position), len(raw))
+			return nil, state.indexFail("string index %d out of range (len %d)", expr.Index.NodeSpan(), int64(position), len(raw))
 		}
 		return String(raw[position : position+1]), nil
 	case Dict:
 		key, ok := index.(String)
 		if !ok {
-			return nil, indexFail("dict index must be string, got %s", expr.Index.NodeSpan(), typeName(index))
+			return nil, state.indexFail("dict index must be string, got %s", expr.Index.NodeSpan(), typeName(index))
 		}
 		value, ok := typed[string(key)]
 		if !ok {
-			return nil, indexFail("missing dict key %q", expr.Index.NodeSpan(), string(key))
+			return nil, state.indexFail("missing dict key %q", expr.Index.NodeSpan(), string(key))
 		}
 		return value, nil
 	default:
-		return nil, indexFail("not indexable: %s", expr.Base.NodeSpan(), typeName(base))
+		return nil, state.indexFail("not indexable: %s", expr.Base.NodeSpan(), typeName(base))
 	}
 }
 
@@ -813,7 +818,7 @@ func (state *machine) evalBinary(expr *parser.BinaryExpr) (Value, error) {
 func (state *machine) evalLogic(expr *parser.BinaryExpr, left Value) (Value, error) {
 	guard, ok := left.(Bool)
 	if !ok {
-		return nil, fail(RuleTypeError,
+		return nil, state.fail(RuleTypeError,
 			fmt.Sprintf("operator %s needs bool operands, got %s (rule: %s)",
 				expr.Op, typeName(left), RuleTypeError),
 			expr.Span)
@@ -830,7 +835,7 @@ func (state *machine) evalLogic(expr *parser.BinaryExpr, left Value) (Value, err
 	}
 	decider, ok := right.(Bool)
 	if !ok {
-		return nil, fail(RuleTypeError,
+		return nil, state.fail(RuleTypeError,
 			fmt.Sprintf("operator %s needs bool operands, got %s (rule: %s)",
 				expr.Op, typeName(right), RuleTypeError),
 			expr.Span)
@@ -860,24 +865,25 @@ func (state *machine) evalArithmetic(expr *parser.BinaryExpr, left Value) (Value
 	}
 	first, ok := left.(Int)
 	if !ok {
-		return nil, fail(RuleTypeError,
+		return nil, state.fail(RuleTypeError,
 			fmt.Sprintf("operator %s needs int operands, got %s (rule: %s)",
 				expr.Op, typeName(left), RuleTypeError),
 			expr.Span)
 	}
 	second, ok := right.(Int)
 	if !ok {
-		return nil, fail(RuleTypeError,
+		return nil, state.fail(RuleTypeError,
 			fmt.Sprintf("operator %s needs int operands, got %s (rule: %s)",
 				expr.Op, typeName(right), RuleTypeError),
 			expr.Span)
 	}
-	return applyIntOp(expr, int64(first), int64(second))
+	return state.applyIntOp(expr, int64(first), int64(second))
 }
 
 // applyIntOp is the pure integer kernel: arithmetic with fail-closed
-// division, plus order comparisons.
-func applyIntOp(expr *parser.BinaryExpr, first, second int64) (Value, error) {
+// division, plus order comparisons. It runs on the machine only for
+// positioned refusals (division by zero, unknown operator).
+func (state *machine) applyIntOp(expr *parser.BinaryExpr, first, second int64) (Value, error) {
 	switch expr.Op {
 	case lexer.Plus:
 		return Int(first + second), nil
@@ -887,7 +893,7 @@ func applyIntOp(expr *parser.BinaryExpr, first, second int64) (Value, error) {
 		return Int(first * second), nil
 	case lexer.Slash, lexer.Percent:
 		if second == 0 {
-			return nil, fail(RuleDivByZero,
+			return nil, state.fail(RuleDivByZero,
 				fmt.Sprintf("operator %s divides by zero (rule: %s)", expr.Op, RuleDivByZero),
 				expr.Span)
 		}
@@ -904,7 +910,7 @@ func applyIntOp(expr *parser.BinaryExpr, first, second int64) (Value, error) {
 	case lexer.Ge:
 		return Bool(first >= second), nil
 	default:
-		return nil, fail(RuleUnsupportedNode,
+		return nil, state.fail(RuleUnsupportedNode,
 			fmt.Sprintf("unsupported operator %s (rule: %s)", expr.Op, RuleUnsupportedNode),
 			expr.Span)
 	}
@@ -919,7 +925,7 @@ func (state *machine) evalUnary(expr *parser.UnaryExpr) (Value, error) {
 	case lexer.Not:
 		guard, ok := operand.(Bool)
 		if !ok {
-			return nil, fail(RuleTypeError,
+			return nil, state.fail(RuleTypeError,
 				fmt.Sprintf("operator ! needs a bool operand, got %s (rule: %s)",
 					typeName(operand), RuleTypeError),
 				expr.Span)
@@ -928,14 +934,14 @@ func (state *machine) evalUnary(expr *parser.UnaryExpr) (Value, error) {
 	case lexer.Minus:
 		number, ok := operand.(Int)
 		if !ok {
-			return nil, fail(RuleTypeError,
+			return nil, state.fail(RuleTypeError,
 				fmt.Sprintf("operator - needs an int operand, got %s (rule: %s)",
 					typeName(operand), RuleTypeError),
 				expr.Span)
 		}
 		return Int(-int64(number)), nil
 	default:
-		return nil, fail(RuleUnsupportedNode,
+		return nil, state.fail(RuleUnsupportedNode,
 			fmt.Sprintf("unsupported operator %s (rule: %s)", expr.Op, RuleUnsupportedNode),
 			expr.Span)
 	}

@@ -94,16 +94,15 @@ func (e *Error) Error() string {
 		e.Msg, e.Pos.Line, e.Pos.Column, e.Pos.Offset, e.Rule)
 }
 
-// spanPos projects a byte span to its error position. Line/column are
-// a single-line projection (line 1, column offset+1): the tracker
-// receives no source text, so only offset and span are exact — the
-// same projection checker.Check uses.
-func spanPos(span lexer.Span) lexer.Pos {
-	return lexer.Pos{Offset: span.Start, Line: 1, Column: span.Start + 1}
+// spanPos resolves a byte span through the Tracker's source: the
+// single shared projection every refusal in this package uses.
+func (tracker *Tracker) spanPos(span lexer.Span) lexer.Pos {
+	return tracker.lines.Resolve(span.Start)
 }
 
 // Tracker spends one Budget node by node. It is not safe for
 // concurrent use: evaluation is single-threaded by construction.
+// lines resolves every refusal through the source New received.
 type Tracker struct {
 	remainingSteps int
 	stepLimit      int
@@ -111,12 +110,14 @@ type Tracker struct {
 	memLimit       int64
 	remainingOut   int
 	outLimit       int
+	lines          lexer.LineTable
 }
 
-// New opens a Tracker over limit. Steps and Mem are both spent by the
-// tracker (Step and Alloc); Out is spent by AddOut at emission;
-// Wall is derived into the run context by the caller (runtime.Run).
-func New(limit Budget) *Tracker {
+// New opens a Tracker over limit, resolving positions through src
+// (the caller's source text: Run passes its src, tests their own).
+// An empty src clamps out-of-range offsets to line 1 column 1
+// while spans stay exact.
+func New(limit Budget, src string) *Tracker {
 	return &Tracker{
 		remainingSteps: limit.Steps,
 		stepLimit:      limit.Steps,
@@ -124,6 +125,7 @@ func New(limit Budget) *Tracker {
 		memLimit:       limit.Mem,
 		remainingOut:   limit.Out,
 		outLimit:       limit.Out,
+		lines:          lexer.NewLineTable(src),
 	}
 }
 
@@ -153,7 +155,7 @@ func (tracker *Tracker) Step(ctx context.Context, span lexer.Span) error {
 		return &Error{
 			Rule: RuleCancelled,
 			Msg:  fmt.Sprintf("cancelled: %v (rule: %s)", cause, RuleCancelled),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}
@@ -161,7 +163,7 @@ func (tracker *Tracker) Step(ctx context.Context, span lexer.Span) error {
 		return &Error{
 			Rule: RuleStepsExceeded,
 			Msg:  fmt.Sprintf("steps exhausted (rule: %s, limit: %d steps)", RuleStepsExceeded, tracker.stepLimit),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}
@@ -181,7 +183,7 @@ func (tracker *Tracker) Alloc(ctx context.Context, span lexer.Span, nbytes int64
 		return &Error{
 			Rule: RuleCancelled,
 			Msg:  fmt.Sprintf("cancelled: %v (rule: %s)", cause, RuleCancelled),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}
@@ -189,7 +191,7 @@ func (tracker *Tracker) Alloc(ctx context.Context, span lexer.Span, nbytes int64
 		return &Error{
 			Rule: RuleMemExceeded,
 			Msg:  fmt.Sprintf("negative mem charge refused (caller bug, rule: %s, need: %d bytes)", RuleMemExceeded, nbytes),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}
@@ -197,7 +199,7 @@ func (tracker *Tracker) Alloc(ctx context.Context, span lexer.Span, nbytes int64
 		return &Error{
 			Rule: RuleMemExceeded,
 			Msg:  fmt.Sprintf("memory exhausted (rule: %s, limit: %d bytes, need: %d bytes)", RuleMemExceeded, tracker.memLimit, nbytes),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}
@@ -219,7 +221,7 @@ func (tracker *Tracker) AddOut(ctx context.Context, span lexer.Span, nbytes int)
 		return &Error{
 			Rule: RuleCancelled,
 			Msg:  fmt.Sprintf("cancelled: %v (rule: %s)", cause, RuleCancelled),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}
@@ -227,7 +229,7 @@ func (tracker *Tracker) AddOut(ctx context.Context, span lexer.Span, nbytes int)
 		return &Error{
 			Rule: RuleOutExceeded,
 			Msg:  fmt.Sprintf("negative out charge refused (caller bug, rule: %s, need: %d bytes)", RuleOutExceeded, nbytes),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}
@@ -235,7 +237,7 @@ func (tracker *Tracker) AddOut(ctx context.Context, span lexer.Span, nbytes int)
 		return &Error{
 			Rule: RuleOutExceeded,
 			Msg:  fmt.Sprintf("output exhausted (rule: %s, limit: %d bytes, need: %d bytes)", RuleOutExceeded, tracker.outLimit, nbytes),
-			Pos:  spanPos(span),
+			Pos:  tracker.spanPos(span),
 			Span: span,
 		}
 	}

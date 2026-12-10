@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Seinra/ariadne/internal/budget"
+	"github.com/Seinra/ariadne/internal/lexer"
 	"github.com/Seinra/ariadne/internal/parser"
 )
 
@@ -17,8 +18,9 @@ func TestDecodedLenMirrorsEvalString(t *testing.T) {
 	for _, raw := range raws {
 		m := &machine{
 			ctx:     context.Background(),
-			tracker: budget.New(budget.Budget{Steps: 100, Mem: 1 << 20}),
+			tracker: budget.New(budget.Budget{Steps: 100, Mem: 1 << 20}, ""),
 			bound:   map[string]Value{},
+			lines:   lexer.NewLineTable(""),
 		}
 		got, err := m.evalString(&parser.StringLit{Value: raw})
 		if err != nil {

@@ -50,9 +50,17 @@ type Expr interface {
 }
 
 // Program is a translation unit: a statement sequence plus EOF.
+// Source retains the exact text Parse scanned: downstream passes
+// (checker.Check, runtime.Run) resolve every position against
+// this text, never another string.
 type Program struct {
 	Stmts []Stmt
 	Span  lexer.Span
+	// Source is the text Parse scanned. Check and Run resolve
+	// positions through it; ParseTokens records the src it was
+	// given. A hand-built Program with no Source resolves every
+	// position to line 1 (offsets and spans stay exact).
+	Source string
 }
 
 // NodeSpan reports the source span of the program.
@@ -264,17 +272,20 @@ func Parse(src string) (*Program, error) {
 }
 
 // ParseTokens parses an already-scanned token stream; src backs the
-// line/column accounting of parse errors.
+// line/column accounting of parse errors and is retained as
+// Program.Source.
 func ParseTokens(tokens []lexer.Token, src string) (*Program, error) {
-	p := &parser{tokens: tokens, src: src}
+	p := &parser{tokens: tokens, src: src, lines: lexer.NewLineTable(src)}
 	return p.parseProgram()
 }
 
-// parser is a cursor over one token stream.
+// parser is a cursor over one token stream. lines is the shared
+// lexer.LineTable over src: every failure resolves through it.
 type parser struct {
 	tokens []lexer.Token
 	next   int
 	src    string
+	lines  lexer.LineTable
 }
 
 func (p *parser) peek() lexer.Token {
@@ -294,39 +305,7 @@ func (p *parser) advance() lexer.Token {
 }
 
 func (p *parser) failAt(tok lexer.Token, msg string) *Error {
-	return &Error{Msg: msg, Pos: offsetPos(p.src, tok.Span.Start), Span: tok.Span}
-}
-
-// offsetPos maps a byte offset to a 1-based line/column with the same
-// newline accounting as the lexer (CRLF collapses, lone CR is a break).
-// Canonical rule lives in lexer.skipSpaceAndComments; parity is pinned
-// by TestParserErrorAfterBlockCommentNewlines.
-func offsetPos(src string, off int) lexer.Pos {
-	if off > len(src) {
-		off = len(src)
-	}
-	line, col := 1, 1
-	idx := 0
-	for idx < off {
-		switch src[idx] {
-		case '\r':
-			if idx+1 < len(src) && src[idx+1] == '\n' {
-				idx += 2
-			} else {
-				idx++
-			}
-			line++
-			col = 1
-		case '\n':
-			idx++
-			line++
-			col = 1
-		default:
-			idx++
-			col++
-		}
-	}
-	return lexer.Pos{Offset: off, Line: line, Column: col}
+	return &Error{Msg: msg, Pos: p.lines.Resolve(tok.Span.Start), Span: tok.Span}
 }
 
 // describe renders a token for diagnostics. Reserved tokens render
@@ -364,7 +343,7 @@ func (p *parser) parseProgram() (*Program, error) {
 		}
 		stmts = append(stmts, stmt)
 	}
-	return &Program{Stmts: stmts, Span: lexer.Span{Start: 0, End: len(p.src)}}, nil
+	return &Program{Stmts: stmts, Span: lexer.Span{Start: 0, End: len(p.src)}, Source: p.src}, nil
 }
 
 func (p *parser) parseStatement() (Stmt, error) {

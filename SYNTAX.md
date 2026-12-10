@@ -60,6 +60,9 @@ with a positioned, word-specific error anywhere they appear.
 Every failure is a typed error naming its rule (S4 shape). Pre-flight
 rejections come from the checker, quota refusals from the budget,
 evaluation faults from the runtime — distinguishable with `errors.As`.
+Positions are real: every error carries the byte offset and span plus
+the true 1-based line and byte-column resolved through the executed
+source (one shared table; see `internal/lexer/lines.go`).
 
 | Rule | When | Phase |
 | --- | --- | --- |
@@ -134,6 +137,10 @@ as `int`, calls as `nil` except `len` as `int` — the rest skips, never a
 false positive). A callee with no entry stays a runtime gate (allow
 decides). No dispatch: an allowed call yields `nil` (S5-exec parked).
 `len`/`print` pin arity 1 as language builtins, outside the registry.
+`Check` validates the registry itself first, in sorted-key order: a `Sig`
+that places a required param after an optional one is a host bug and
+fails closed with `arity-mismatch` naming the `Sig` and both params —
+before any program check runs.
 
 ## Astrin compatibility
 
