@@ -37,9 +37,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"sort"
@@ -966,6 +969,213 @@ func valueBytes(value Value) (int64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// maxHostPayloadBytes bounds provider-side JSON payloads before parsing:
+// the bridge refuses anything larger with rule type-error, so a
+// hostile payload cannot turn parsing itself into a DoS vector.
+const maxHostPayloadBytes = 1 << 20
+
+// ValueFromJSON converts a host-side JSON payload into a data Value
+// (bridge coercion, exact-or-refuse): null/bool/string pass through,
+// numbers convert only when exactly integral and in int64 range
+// (decoded with json.Number and parsed digit-by-digit, never through
+// float64, never through big integers — hostile magnitudes like
+// "1e999999999" refuse in O(length)), arrays and objects convert
+// recursively; fractional, out-of-range, malformed and oversize
+// payloads refuse with rule type-error. The bridge never invents
+// precision and never smuggles handles. Float literals stay rejected
+// in the language; only host JSON crosses here.
+func ValueFromJSON(data []byte) (Value, error) {
+	if len(data) > maxHostPayloadBytes {
+		return nil, &Error{Rule: RuleTypeError, Msg: fmt.Sprintf("host payload exceeds %d bytes (rule: %s)", maxHostPayloadBytes, RuleTypeError)}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var native any
+	if err := dec.Decode(&native); err != nil {
+		return nil, &Error{Rule: RuleTypeError, Msg: fmt.Sprintf("host payload is not JSON (rule: %s)", RuleTypeError)}
+	}
+	// A second Decode distinguishes clean EOF from any trailing bytes:
+	// only io.EOF (trailing whitespace) accepts. dec.More reports
+	// false when the trailer starts with ] or }, so it cannot gate here.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, &Error{Rule: RuleTypeError, Msg: fmt.Sprintf("host payload has trailing data (rule: %s)", RuleTypeError)}
+	}
+	return valueFromNative(native)
+}
+
+// valueFromNative converts decoder output; total over JSON shapes —
+// every shape the decoder can produce is covered, anything else is
+// a host bug refused fail-closed.
+func valueFromNative(native any) (Value, error) {
+	switch typed := native.(type) {
+	case nil:
+		return Nil{}, nil
+	case bool:
+		return Bool(typed), nil
+	case string:
+		return String(typed), nil
+	case json.Number:
+		return exactIntFromNumber(typed)
+	case []any:
+		list := make(List, 0, len(typed))
+		for _, elem := range typed {
+			converted, err := valueFromNative(elem)
+			if err != nil {
+				return nil, err
+			}
+			list = append(list, converted)
+		}
+		return list, nil
+	case map[string]any:
+		dict := make(Dict, len(typed))
+		for key, elem := range typed {
+			converted, err := valueFromNative(elem)
+			if err != nil {
+				return nil, err
+			}
+			dict[key] = converted
+		}
+		return dict, nil
+	default:
+		return nil, &Error{Rule: RuleTypeError, Msg: fmt.Sprintf("unsupported host JSON value %T (rule: %s)", native, RuleTypeError)}
+	}
+}
+
+// exactIntFromNumber converts an integral in-range JSON number to Int:
+// NaN/Inf (not producible by the decoder, refused anyway), fractions
+// and out-of-range magnitudes refuse with rule type-error — never a
+// silent rounding, never an overflowing conversion. The parse is
+// digit-by-digit over the literal, so hostile magnitudes refuse in
+// O(length) with no big-integer allocation.
+func exactIntFromNumber(n json.Number) (Int, error) {
+	refuse := func() (Int, error) {
+		return 0, &Error{Rule: RuleTypeError, Msg: fmt.Sprintf("host number %s is not an exact int64 (rule: %s)", string(n), RuleTypeError)}
+	}
+	neg, digits, ok := intDigits(string(n))
+	if !ok || len(digits) > 19 {
+		return refuse()
+	}
+	if digits == "" {
+		return 0, nil
+	}
+	// Parse with the sign attached so the int64 minimum
+	// (-9223372036854775808, magnitude one past MaxInt64) converts
+	// instead of overflowing a positive ParseInt before negation.
+	signed := digits
+	if neg {
+		signed = "-" + digits
+	}
+	num, err := strconv.ParseInt(signed, 10, 64)
+	if err != nil {
+		return refuse()
+	}
+	return Int(num), nil
+}
+
+// intDigits parses a JSON number literal into sign plus integer digit
+// string: fractions must be all-zero (else the value is not exact),
+// the value is scaled by the exponent, and magnitudes over 19 digits
+// refuse upstream (int64 tops out at 19 digits). Pure O(length)
+// digit work — no float64, no big integers, so hostile magnitudes
+// refuse cheaply instead of allocating.
+func intDigits(s string) (neg bool, digits string, ok bool) {
+	mant, expStr, neg, ok := splitJSONNumber(s)
+	if !ok {
+		return false, "", false
+	}
+	exp, ok := boundedExp(expStr)
+	if !ok {
+		return false, "", false
+	}
+	intPart, fracPart, ok := splitFrac(mant)
+	if !ok {
+		return false, "", false
+	}
+	if !allDigits(intPart + fracPart) {
+		return false, "", false
+	}
+	digits, ok = scaleDigits(intPart, fracPart, exp)
+	if !ok {
+		return false, "", false
+	}
+	return neg, digits, true
+}
+
+// splitJSONNumber separates sign, mantissa and exponent of a JSON
+// number literal; empty mantissas refuse.
+func splitJSONNumber(s string) (mant, expStr string, neg bool, ok bool) {
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	} else {
+		s = strings.TrimPrefix(s, "+")
+	}
+	mant, expStr = s, "0"
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mant, expStr = s[:i], s[i+1:]
+	}
+	if mant == "" {
+		return "", "", false, false
+	}
+	return mant, expStr, neg, true
+}
+
+// boundedExp parses the exponent and caps its magnitude: anything
+// past ±25 cannot land in int64, so it refuses before any scaling
+// work turns a hostile magnitude into an allocation.
+func boundedExp(expStr string) (int, bool) {
+	exp, err := strconv.Atoi(expStr)
+	if err != nil || exp > 25 || exp < -25 {
+		return 0, false
+	}
+	return exp, true
+}
+
+// splitFrac separates integer and fraction parts; a literal with
+// neither refuses.
+func splitFrac(mant string) (intPart, fracPart string, ok bool) {
+	intPart, fracPart = mant, ""
+	if i := strings.Index(mant, "."); i >= 0 {
+		intPart, fracPart = mant[:i], mant[i+1:]
+	}
+	if intPart == "" && fracPart == "" {
+		return "", "", false
+	}
+	return intPart, fracPart, true
+}
+
+// allDigits reports whether every character is an ASCII digit.
+func allDigits(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// scaleDigits strips leading zeros, cancels a negative exponent
+// against trailing zeros (2.0 → 2, never 2.5 → 2), and appends
+// zeros for a positive exponent. A surviving negative exponent
+// means a fraction: refuse.
+func scaleDigits(intPart, fracPart string, exp int) (string, bool) {
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return "", true
+	}
+	exp -= len(fracPart)
+	for len(digits) > 0 && exp < 0 && strings.HasSuffix(digits, "0") {
+		digits = digits[:len(digits)-1]
+		exp++
+	}
+	if exp < 0 {
+		return "", false
+	}
+	digits += strings.Repeat("0", exp)
+	return digits, true
 }
 
 // evalRange builds the Starlark-style integer list (T17, S2):
