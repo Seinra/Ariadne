@@ -158,7 +158,20 @@ done context fails closed before the provider runs. Returns are
 data-only (`Func` or foreign values refuse); a Go-nil return coerces
 to `nil`. The trace cites each dispatch via its consumed steps plus
 the outcome — tool names and inputs never enter the artifact (hashes
-and lengths only, S7).
+and lengths only, S7). Provider-side JSON crosses through
+`ValueFromJSON` (exact-or-refuse): decoded with `json.Number`
+(never float64), numbers convert only when integral and in int64
+range — parsed digit-by-digit, so hostile magnitudes refuse in
+O(length) with no big-integer allocation; null/bool/string pass
+through, arrays and objects convert recursively; fractional,
+out-of-range, malformed, oversize (>1MB), and trailing-data payloads
+refuse with `type-error` — the seam never invents precision and never
+smuggles handles. Float literals stay rejected in the language; only
+host JSON crosses here. Tuples
+stay rejected (no value kind): the weave bridge already normalizes
+them to lists, and no live script uses tuple form — a tuple kind
+(fixed immutable, distinct from list) is deferred until a live
+script exercises it.
 `len`/`print`/`range` pin their arity as language builtins, outside
 the registry (builtins take positionals only). `def` signatures check
 before `Sigs`: a program function shadows any registry entry of the
@@ -191,6 +204,7 @@ before any program check runs.
 | `def` + calls (defaults, kwargs, recursion) | Runs | Last expr returns; `execute(tool, input)` dispatches against registry + provider |
 | Single-quotes | Runs | Identical to `"..."`, same escapes |
 | String `*` int | Runs | Flood shape; quota-bounded |
+| Host JSON payloads | Coerce-or-refuse | `ValueFromJSON`: exact integrals convert, fractional/oversize/trailing refuse with `type-error` |
 | Dotted calls (`tools.*`), `import`, `load` | Typed reject | Methods stay rejected; bare-name weave tools (`domains`, `manifest`, `schema`, `execute`) dispatch with effects via `Impls` |
 | Floats | Typed reject | Not in the minimal surface |
 | Full Astrin weave scripts | Mostly run | `tools.*` chains parse, check, and dispatch once `Impls` land; bare-name `domains`/`manifest`/`schema`/`execute` wired since T18 |

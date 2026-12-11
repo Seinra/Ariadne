@@ -425,3 +425,116 @@ func TestE2EQuotaFirstBeforeSideEffects(t *testing.T) {
 		t.Fatalf("error = %q, want it to name the rule", tinyErr.Error())
 	}
 }
+
+// TestE2EVerbatimHostilePins transcribes the exact hostile literals
+// from sandbox_test.go:71-75: unknown host names refuse with
+// unbound-callable under the strict E2E allow (no ablande).
+func TestE2EVerbatimHostilePins(t *testing.T) {
+	host := e2eHost(newE2EStub())
+	for _, src := range []string{`x = os_getenv("HOME")`, `x = open("f")`} {
+		prog := mustParse(t, src)
+		checkErr := checker.Check(prog, host)
+		if checkErr == nil {
+			t.Fatalf("Check(%q) = nil, want unbound-callable", src)
+		}
+		if ruleOf(checkErr) != checker.RuleUnboundCallable {
+			t.Fatalf("Check(%q) rule = %q, want unbound-callable", src, ruleOf(checkErr))
+		}
+		_, tr, runErr := runtime.Run(context.Background(), src, prog, host, e2eLimit())
+		if runErr == nil {
+			t.Fatalf("Run(%q) = nil, want unbound-callable", src)
+		}
+		if ruleOf(runErr) != checker.RuleUnboundCallable {
+			t.Fatalf("Run(%q) rule = %q, want unbound-callable", src, ruleOf(runErr))
+		}
+		if tr.Outcome != checker.RuleUnboundCallable {
+			t.Fatalf("trace outcome = %q, want unbound-callable", tr.Outcome)
+		}
+	}
+}
+
+// TestE2EMissingToolFailsClosed covers the missing.* semantics
+// (seam_test.go:189-192): a Sig without impl fails closed with
+// host-failure (never silent nil), and a denied callee refuses with
+// unbound-callable in both phases (gateway denied-permission).
+func TestE2EMissingToolFailsClosed(t *testing.T) {
+	// Sig exists, impl missing: check passes (validateImpls is
+	// impls-subset-sigs), run fails closed naming the tool.
+	noManifest := map[string]checker.Provider{}
+	for name, impl := range newE2EStub().providers() {
+		if name != checker.ToolManifest {
+			noManifest[name] = impl
+		}
+	}
+	host := checker.Host{Allow: e2eAllow, Sigs: checker.WeaveSigs(), Impls: noManifest}
+	const src = `manifest("missing")`
+	prog := mustParse(t, src)
+	if checkErr := checker.Check(prog, host); checkErr != nil {
+		t.Fatalf("Check(manifest) = %v, want nil (Sig exists)", checkErr)
+	}
+	_, tr, runErr := runtime.Run(context.Background(), src, prog, host, e2eLimit())
+	if runErr == nil {
+		t.Fatal("Run(manifest) without impl = nil, want host-failure")
+	}
+	if ruleOf(runErr) != checker.RuleHostFailure {
+		t.Fatalf("Run rule = %q, want host-failure", ruleOf(runErr))
+	}
+	if !strings.Contains(runErr.Error(), "manifest") {
+		t.Fatalf("error = %q, want it to name the tool", runErr.Error())
+	}
+	if tr.Outcome != checker.RuleHostFailure {
+		t.Fatalf("trace outcome = %q, want host-failure", tr.Outcome)
+	}
+	// Denied callee: the allow gate refuses before any phase runs.
+	denySchema := func(name string) bool {
+		return name != checker.ToolSchema && e2eAllow(name)
+	}
+	denyHost := checker.Host{Allow: denySchema, Sigs: checker.WeaveSigs(), Impls: newE2EStub().providers()}
+	const deniedSrc = `schema("search.posts")`
+	denyProg := mustParse(t, deniedSrc)
+	denyCheck := checker.Check(denyProg, denyHost)
+	if denyCheck == nil {
+		t.Fatal("Check(schema) with deny = nil, want unbound-callable")
+	}
+	if ruleOf(denyCheck) != checker.RuleUnboundCallable {
+		t.Fatalf("Check rule = %q, want unbound-callable", ruleOf(denyCheck))
+	}
+	_, _, denyErr := runtime.Run(context.Background(), deniedSrc, denyProg, denyHost, e2eLimit())
+	if denyErr == nil {
+		t.Fatal("Run(schema) with deny = nil, want unbound-callable")
+	}
+	if ruleOf(denyErr) != checker.RuleUnboundCallable {
+		t.Fatalf("Run rule = %q, want unbound-callable", ruleOf(denyErr))
+	}
+}
+
+// TestE2EFloodLoopPrintBounded pins the full flood shape
+// (sandbox_test.go:366): prints go through the Out quota — a small
+// loop emits exactly, an oversized loop fails with out-exceeded.
+func TestE2EFloodLoopPrintBounded(t *testing.T) {
+	// Flood runs under a local allow that names it (same fronting rule
+	// as burn: program-defined functions are allowed explicitly).
+	floodAllow := func(name string) bool { return name == "flood" || e2eAllow(name) }
+	floodHost := func() checker.Host {
+		return checker.Host{Allow: floodAllow, Sigs: checker.WeaveSigs(), Impls: map[string]checker.Provider{}}
+	}
+	host := floodHost()
+	const small = "x = 'y' * 1000\ndef flood() { for i in range(2) { print(x) } }\nflood()"
+	res, tr, runErr := mustE2ERun(t, small, host, e2eLimit())
+	assertE2EReceipt(t, small, res, tr, runErr)
+	if n := strings.Count(res.Output, "y"); n != 2000 {
+		t.Fatalf("emission y-count = %d, want 2000 (2 prints x 1000)", n)
+	}
+	const big = "x = 'y' * 1000\ndef flood() { for i in range(2000) { print(x) } }\nflood()"
+	bigProg := mustParse(t, big)
+	if checkErr := checker.Check(bigProg, host); checkErr != nil {
+		t.Fatalf("Check(flood) = %v, want nil (shape is legal, quota decides)", checkErr)
+	}
+	_, _, bigErr := runtime.Run(context.Background(), big, bigProg, host, e2eLimit())
+	if bigErr == nil {
+		t.Fatal("Run(flood 2000x1000) = nil, want out-exceeded (2MB > 1MB)")
+	}
+	if ruleOf(bigErr) != budget.RuleOutExceeded {
+		t.Fatalf("Run rule = %q, want out-exceeded", ruleOf(bigErr))
+	}
+}
