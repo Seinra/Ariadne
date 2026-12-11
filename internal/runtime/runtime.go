@@ -15,9 +15,11 @@
 //
 // Block and Program values are their last statement value (nil when
 // empty); a for value is its last body value (nil when it never runs);
-// an allowed call evaluates its args left to right and yields nil —
-// host-function dispatch is parked (S5), so calls prove gating and
-// step accounting, not effects. Binary && and ||
+// an allowed call evaluates its args left to right, then dispatches
+// through the host registry (S5-exec): a registered implementation
+// runs synchronously and yields its value; a known tool with no
+// implementation fails closed (rule host-failure, never silent nil).
+// Binary && and ||
 // short-circuit like Go: the skipped side costs no steps. Steps,
 // Mem, and Out are all enforced (precedence: cancel > mem > steps >
 // out): Out is charged exactly once per Run, post-eval, with the
@@ -38,6 +40,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -62,6 +65,12 @@ const (
 	RuleIntOutOfRange   = "int-out-of-range"
 	RuleUnsupportedNode = "unsupported-node"
 	RuleUndefinedName   = "undefined-name"
+	// RuleHostFailure is the T18 host-fault refusal (S4): the same
+	// rule Check uses — dispatch raises it for a missing or failing
+	// implementation, naming the tool plus the cause, never the
+	// inputs. Kept literal-equal to checker.RuleHostFailure (pinned
+	// by TestRuleHostFailureParity): one rule in both phases.
+	RuleHostFailure = "host-failure"
 )
 
 // Error is a typed evaluation refusal naming its rule (S4 shape).
@@ -212,9 +221,12 @@ func renderValue(value Value, lines lexer.LineTable, span lexer.Span) (string, e
 // Value is a runtime value: Int, String, Bool, Nil (T7) plus List
 // and Dict (T11, S2). Compounds are immutable by construction — the
 // language has no mutation, literals build fresh trees — so cycles
-// are impossible and == is deterministic.
+// are impossible and == is deterministic. Every value also
+// implements checker.Value through HostValue (T18, S5): the seam
+// contract for host dispatch.
 type Value interface {
 	valueNode()
+	HostValue()
 }
 
 // Int is a 64-bit integer value.
@@ -274,6 +286,18 @@ type Dict map[string]Value
 
 func (Dict) valueNode() {}
 
+// HostValue markers: every runtime value crosses the host seam as a
+// checker.Value (T18, S5) — data only, never handles. The marker is
+// the seam contract: providers receive and return these concrete
+// types, and dispatch refuses anything else.
+func (Int) HostValue()    {}
+func (String) HostValue() {}
+func (Bool) HostValue()   {}
+func (Nil) HostValue()    {}
+func (List) HostValue()   {}
+func (Dict) HostValue()   {}
+func (Func) HostValue()   {}
+
 // typeName reports the runtime type of a value for diagnostics
 // (T7 scalars plus T11 List/Dict).
 func typeName(value Value) string {
@@ -327,6 +351,8 @@ type machine struct {
 	ctx     context.Context
 	tracker *budget.Tracker
 	allow   func(string) bool
+	impls   map[string]checker.Provider
+	sigs    map[string]checker.Sig
 	top     *frame
 	cur     *frame
 	prints  []string
@@ -459,6 +485,8 @@ func Run(ctx context.Context, src string, prog *parser.Program, host checker.Hos
 		ctx:     ctx,
 		tracker: budget.New(limit, src),
 		allow:   host.Allow,
+		impls:   host.Impls,
+		sigs:    host.Sigs,
 		top:     &frame{vars: make(map[string]Value)},
 		lines:   lines,
 	}
@@ -710,10 +738,13 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 // Check), then dispatches: print evaluates its single arg and appends
 // the render to the sink, yielding nil; len evaluates its single arg
 // and yields the count (list elements, string bytes, dict keys)
-// without Mem charge (index/len reuse values); any other allowed call
-// evaluates its args left to right for their steps and yields nil.
-// T14 keeps the two-named-builtin shape with checker-pinned arity 1
-// (never registry entries; S5 post-MVP still dispatches nothing).
+// without Mem charge (index/len reuse values); range builds the
+// Starlark-style list. A program-defined function wins over any
+// registry entry of the same name (prevuelo checks `def` before
+// Sigs). A registered host implementation runs synchronously with
+// the run context and yields its value (T18, S5-exec); a known tool
+// with no implementation fails closed with rule host-failure; an
+// unknown name keeps the T14 open gate (args evaluate, yields nil).
 // Operand types stay runtime-owned: anything but exactly 1 fitting
 // argument fails closed as type-error naming the builtin. The
 // pre-flight pins the same arity first (rule arity-mismatch), so the
@@ -782,6 +813,28 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 			fmt.Sprintf("%q is not callable, got %s (rule: %s)", name, typeName(value), RuleTypeError),
 			call.Func.Span)
 	}
+	// T18: S5-exec dispatch. A registered implementation runs
+	// synchronously with the run context and yields its value. A
+	// known tool (with a Sig) but no implementation fails closed
+	// here with rule host-failure, never a silent nil. An unknown
+	// name keeps the T14 open gate: its args evaluate for their
+	// steps and the call yields nil.
+	if impl, ok := state.impls[name]; ok {
+		return state.dispatchCall(call, name, impl)
+	}
+	return state.evalOpenCall(call, name)
+}
+
+// evalOpenCall runs the T14 open gate for names with no registered
+// implementation: a known tool (with a Sig) fails closed with rule
+// host-failure, never a silent nil; an unknown name evaluates its
+// args for their steps and yields nil.
+func (state *machine) evalOpenCall(call *parser.CallExpr, name string) (Value, error) {
+	if _, known := state.sigs[name]; known {
+		return nil, state.fail(RuleHostFailure,
+			fmt.Sprintf("host tool %q has no implementation (rule: %s)", name, RuleHostFailure),
+			call.Func.Span)
+	}
 	for _, arg := range call.Args {
 		if _, err := state.evalNode(arg); err != nil {
 			return nil, err
@@ -793,6 +846,126 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 		}
 	}
 	return Nil{}, nil
+}
+
+// dispatchCall runs one registered host-tool implementation (T18,
+// S5-exec): positional args evaluate left to right, kwargs in source
+// order (a duplicate name is an interior type-error — prevuelo
+// refuses it first through matchHostCall, and eval never trusts the
+// caller to have checked), then one dispatch step charges before the
+// call (quota-first and cancel-first: an exhausted quota or a done
+// context fails closed before the implementation runs), the provider
+// runs synchronously with the run context, and its return charges
+// Alloc by measured size with saturation. Any provider error maps to
+// the same host-failure rule Check uses, naming the tool plus the
+// cause — inputs never enter the message, so secrets stay out of the
+// clear. A Func return (top-level or nested) refuses: the seam is
+// data-only. A Go-nil return coerces to Nil.
+func (state *machine) dispatchCall(call *parser.CallExpr, name string, impl checker.Provider) (Value, error) {
+	positionals := make([]checker.Value, 0, len(call.Args))
+	for _, arg := range call.Args {
+		value, err := state.evalNode(arg)
+		if err != nil {
+			return nil, err
+		}
+		positionals = append(positionals, value)
+	}
+	keyworded := make(map[string]checker.Value, len(call.Kwargs))
+	for _, kw := range call.Kwargs {
+		if _, dup := keyworded[kw.Name.Name]; dup {
+			return nil, state.fail(RuleTypeError,
+				fmt.Sprintf("%q got duplicate argument %q (rule: %s)", name, kw.Name.Name, RuleTypeError),
+				kw.Name.Span)
+		}
+		value, err := state.evalNode(kw.Value)
+		if err != nil {
+			return nil, err
+		}
+		keyworded[kw.Name.Name] = value
+	}
+	if err := state.tracker.Step(state.ctx, call.Span); err != nil {
+		return nil, err
+	}
+	returned, err := impl(state.ctx, positionals, keyworded)
+	if err != nil {
+		return nil, state.fail(RuleHostFailure,
+			fmt.Sprintf("host tool %q failed: %v (rule: %s)", name, err, RuleHostFailure),
+			call.Span)
+	}
+	if returned == nil {
+		return Nil{}, nil
+	}
+	sized, ok := returned.(Value)
+	if !ok {
+		return nil, state.fail(RuleHostFailure,
+			fmt.Sprintf("host tool %q returned a non-data value (rule: %s)", name, RuleHostFailure),
+			call.Span)
+	}
+	if _, isFunc := sized.(Func); isFunc {
+		return nil, state.fail(RuleHostFailure,
+			fmt.Sprintf("host tool %q returned a function, want data (rule: %s)", name, RuleHostFailure),
+			call.Span)
+	}
+	size, ok := valueBytes(sized)
+	if !ok {
+		return nil, state.fail(RuleHostFailure,
+			fmt.Sprintf("host tool %q returned a non-data value (rule: %s)", name, RuleHostFailure),
+			call.Span)
+	}
+	if err := state.tracker.Alloc(state.ctx, call.Span, size); err != nil {
+		return nil, err
+	}
+	return sized, nil
+}
+
+// addSat adds with saturation at math.MaxInt64: measurement never
+// wraps past int64 range, so hostile shapes fail closed on quota
+// instead of underflowing into a free pass (mirroring repeatString).
+func addSat(first, second int64) int64 {
+	if second > 0 && first > math.MaxInt64-second {
+		return math.MaxInt64
+	}
+	return first + second
+}
+
+// valueBytes measures the Mem quota a dispatched return costs (T18,
+// S5): the same unit table eval charges (IntBytes, BoolBytes,
+// ListSlotBytes, DictEntryOverhead, decoded string bytes). Anything
+// but the data values (Func, foreign seam values) reports false —
+// the caller refuses them with host-failure, never charges them.
+func valueBytes(value Value) (int64, bool) {
+	switch typed := value.(type) {
+	case Nil:
+		return 0, true
+	case Bool:
+		return budget.BoolBytes, true
+	case Int:
+		return budget.IntBytes, true
+	case String:
+		return int64(len(string(typed))), true
+	case List:
+		total := int64(len(typed)) * budget.ListSlotBytes
+		for _, elem := range typed {
+			size, ok := valueBytes(elem)
+			if !ok {
+				return 0, false
+			}
+			total = addSat(total, size)
+		}
+		return total, true
+	case Dict:
+		var total int64
+		for key, elem := range typed {
+			size, ok := valueBytes(elem)
+			if !ok {
+				return 0, false
+			}
+			total = addSat(addSat(total, int64(len(key))), addSat(budget.DictEntryOverhead, size))
+		}
+		return total, true
+	default:
+		return 0, false
+	}
 }
 
 // evalRange builds the Starlark-style integer list (T17, S2):

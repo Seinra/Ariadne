@@ -141,16 +141,38 @@ Type, Required}` with types `int str bool nil list dict float any`;
 only fully-known argument types are checked (literals, `for`-bound idents
 as `int`, calls as `nil` except `len` as `int` — the rest skips, never a
 false positive). A callee with no entry stays a runtime gate (allow
-decides). No dispatch: an allowed call yields `nil` (S5-exec parked).
+decides): an allowed call evaluates its args and yields `nil`, exactly
+like T14. Dispatch (S5-exec, T18): `Impls` carries the runnable
+implementations (`Provider`: `func(ctx, args, kwargs) (Value, error)`,
+sync, honoring cancellation through the run context). An allowed call
+to a registered name invokes its provider and yields the returned
+value; an allowed call to a known tool (with a `Sig`) but no
+implementation fails closed with `host-failure`, never a silent nil.
+An `Impl` with no `Sig` is a host wiring bug: `Check` refuses it with
+the same rule before any program check runs — one rule, `host-failure`,
+for host faults in both phases. A provider error maps to that rule
+naming the tool plus the cause, never the inputs (which may carry
+secrets). Each dispatch charges 1 step plus `Alloc` of the measured
+return (same unit table as eval, saturating); an exhausted quota or a
+done context fails closed before the provider runs. Returns are
+data-only (`Func` or foreign values refuse); a Go-nil return coerces
+to `nil`. The trace cites each dispatch via its consumed steps plus
+the outcome — tool names and inputs never enter the artifact (hashes
+and lengths only, S7).
 `len`/`print`/`range` pin their arity as language builtins, outside
 the registry (builtins take positionals only). `def` signatures check
 before `Sigs`: a program function shadows any registry entry of the
 same name, and its calls match positionals plus keywords by name.
-Keyword arguments on builtins or host calls refuse with `type-error` —
+Host calls with a `Sig` match positionals plus keywords by name too
+(walk-parity with dispatch, which receives both); unknown or
+duplicate keywords refuse with `type-error`, missing required params
+with `arity-mismatch`. Keyword arguments on builtins still refuse with
+`type-error` —
 no silent drop. Calling a bound non-function (a variable or loop
 binding) refuses with `type-error` in prevuelo; unknown names stay
 allow-gated (S5 dispatch owns them, never this rule).
-`Check` validates the registry itself first, in sorted-key order: a `Sig`
+`Check` validates the registry itself first, in sorted-key order:
+a `Sig`
 that places a required param after an optional one is a host bug and
 fails closed with `arity-mismatch` naming the `Sig` and both params —
 before any program check runs.
@@ -160,18 +182,18 @@ before any program check runs.
 | Astrin usage | In Ariadne | Notes |
 | --- | --- | --- |
 | `print(x)` | Runs | Sink + Tijera + Out quota |
-| `tools.*` allowed | Runs, yields nil | Registry entry optional (arity/types checked when present); no provider dispatch yet (S5) |
+| `tools.*` allowed | Runs, yields provider value | Registry entry required for dispatch (`WeaveSigs` mirrors `domains`/`manifest`/`schema`/`execute`); known tool without `Impl` fails `host-failure`, never silent nil |
 | `tools.*` denied | Typed reject `unbound-callable` | Check + eval double-gate |
 | `len(x)`, indexing, dict/list literals | Runs | Since 0.1.0 surface |
 | `=` top-level + globals | Runs | Creates and reassigns; sequential prevuelo |
 | Comprehensions (list+dict, nested, `if`) | Runs | Bindings never leak; non-bool filters refuse |
 | `for` over list/dict + `range()` | Runs | Dicts iterate sorted keys; `range()` is Starlark-style 1–3 args |
-| `def` + calls (defaults, kwargs, recursion) | Runs | Last expr returns; `execute(tool, input)` checks against the registry |
+| `def` + calls (defaults, kwargs, recursion) | Runs | Last expr returns; `execute(tool, input)` dispatches against registry + provider |
 | Single-quotes | Runs | Identical to `"..."`, same escapes |
 | String `*` int | Runs | Flood shape; quota-bounded |
-| Dotted calls (`tools.*`), `import`, `load` | Typed reject | Methods stay rejected; dispatch with effects is S5, calls still yield nil when allowed |
+| Dotted calls (`tools.*`), `import`, `load` | Typed reject | Methods stay rejected; bare-name weave tools (`domains`, `manifest`, `schema`, `execute`) dispatch with effects via `Impls` |
 | Floats | Typed reject | Not in the minimal surface |
-| Full Astrin weave scripts | Mostly run | Everything except S5 provider dispatch: `tools.*` chains parse and check, but calls yield nil until providers land |
+| Full Astrin weave scripts | Mostly run | `tools.*` chains parse, check, and dispatch once `Impls` land; bare-name `domains`/`manifest`/`schema`/`execute` wired since T18 |
 
 ## Legend
 
@@ -191,5 +213,6 @@ before any program check runs.
 
 ## Next step
 
-Wire provider dispatch for `tools.*` (S5) to run real Astrin scripts, or
-cite `Trace.ID()` from receipts as execution evidence.
+S5 dispatch landed (T18): the four weave tools dispatch through
+`Impls` against `WeaveSigs`. Cite `Trace.ID()` from receipts as
+execution evidence.

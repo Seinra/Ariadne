@@ -29,16 +29,28 @@ func TestRunThreadsHostArity(t *testing.T) {
 	sigs := map[string]checker.Sig{
 		"f": {Params: []checker.Param{{Name: "a", Type: checker.ValInt, Required: true}}},
 	}
-	// Aridad correcta corre: la call rinde nil, sin dispatch real.
-	res, err := runHost(t, `f(1)`, hostAll(sigs), limit)
+	// T18: una call con implemento despacha y rinde su valor.
+	dispatched := checker.Host{Allow: allowAll, Sigs: sigs, Impls: map[string]checker.Provider{
+		"f": func(ctx context.Context, args []checker.Value, kwargs map[string]checker.Value) (checker.Value, error) {
+			return runtime.Int(7), nil
+		},
+	}}
+	res, err := runHost(t, `f(1)`, dispatched, limit)
 	if err != nil {
-		t.Fatalf("Run f(1) = %v, want nil", err)
+		t.Fatalf("Run f(1) = %v, want nil (dispatched)", err)
 	}
-	if _, ok := res.Value.(runtime.Nil); !ok {
-		t.Fatalf("value type = %T, want nil-value (no dispatch)", res.Value)
+	if res.Value != runtime.Int(7) {
+		t.Fatalf("value = %#v, want 7 (impl return)", res.Value)
+	}
+	// T18: una tool conocida (con Sig) y permitida pero sin
+	// implemento falla cerrada con host-failure, nunca nil
+	// silencioso (cambio de comportamiento T18: fail-closed).
+	_, err = runHost(t, `f(1)`, hostAll(sigs), limit)
+	if ruleOf(err) != runtime.RuleHostFailure {
+		t.Fatalf("rule = %q, want %q (err = %v)", ruleOf(err), runtime.RuleHostFailure, err)
 	}
 	// Aridad rota frena en pre-vuelo con la regla nueva.
-	_, err = runHost(t, `f(1, 2)`, hostAll(sigs), limit)
+	_, err = runHost(t, `f(1, 2)`, dispatched, limit)
 	if ruleOf(err) != checker.RuleArityMismatch {
 		t.Fatalf("rule = %q, want %q (err = %v)", ruleOf(err), checker.RuleArityMismatch, err)
 	}
