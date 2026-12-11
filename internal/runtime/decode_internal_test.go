@@ -14,14 +14,15 @@ import (
 // byte-for-byte, so a future escape added to one side breaks this
 // test instead of silently drifting Mem accounting.
 func TestDecodedLenMirrorsEvalString(t *testing.T) {
-	raws := []string{`""`, `"a"`, `"a\nb"`, `"a\tb"`, `"a\"b"`, `"a\\b"`, `"a\rb"`}
+	raws := []string{`""`, `"a"`, `"a\nb"`, `"a\tb"`, `"a\"b"`, `"a\\b"`, `"a\rb"`, `''`, `'a'`, `'a\nb'`, `'it\'s'`, `'say "hi"'`}
 	for _, raw := range raws {
 		m := &machine{
 			ctx:     context.Background(),
 			tracker: budget.New(budget.Budget{Steps: 100, Mem: 1 << 20}, ""),
-			bound:   map[string]Value{},
+			top:     &frame{vars: map[string]Value{}},
 			lines:   lexer.NewLineTable(""),
 		}
+		m.cur = m.top
 		got, err := m.evalString(&parser.StringLit{Value: raw})
 		if err != nil {
 			t.Fatalf("evalString(%q) unexpected error: %v", raw, err)

@@ -178,8 +178,8 @@ func TestRunIndexLenFailClosed(t *testing.T) {
 		{name: "len arity two", src: `len("a", "b")`, allow: allowAll, wantRule: checker.RuleArityMismatch, wantIn: "len"},
 		{name: "len denied", src: `len("hi")`, allow: denyAll, wantRule: checker.RuleUnboundCallable, wantIn: "len"},
 		{name: "len unbound arg", src: `len(x)`, allow: allowAll, wantRule: checker.RuleUndefinedName, wantIn: "x"},
-		{name: "for over list", src: `{ for i in [1, 2] { i } }`, allow: allowAll, wantRule: runtime.RuleNotIterable, wantIn: "int"},
-		{name: "for over dict", src: `{ for i in {"a": 1} { i } }`, allow: allowAll, wantRule: runtime.RuleNotIterable, wantIn: "int"},
+		{name: "for over string", src: `{ for i in "ab" { i } }`, allow: allowAll, wantRule: runtime.RuleNotIterable, wantIn: "list or dict"},
+		{name: "for over bool", src: `{ for i in true { i } }`, allow: allowAll, wantRule: runtime.RuleNotIterable, wantIn: "list or dict"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

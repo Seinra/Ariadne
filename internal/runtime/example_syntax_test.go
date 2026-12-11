@@ -88,3 +88,17 @@ func ExampleRun_traceCite() {
 	fmt.Println(first.ID() == second.ID(), first.Outcome)
 	// Output: true ok
 }
+
+// ExampleRun_surfaceT17 composes the T17 surface: a `def` with a
+// default, a filtered comprehension over `range()`, and a top-level
+// global. The body value (last expr) is the return.
+func ExampleRun_surfaceT17() {
+	res, outcome, err := runSrc(`{ def total(xs, keep=1) { total = 0 for x in xs { if x % 2 == keep { total = total + x } } total } total([y for y in range(6)]) }`,
+		checker.Host{Allow: allowAll}, budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Println(res.Output, res.Truncated, outcome)
+	// Output: 9 false ok
+}

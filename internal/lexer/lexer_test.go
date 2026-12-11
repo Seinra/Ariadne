@@ -310,7 +310,6 @@ func TestLexerErrorsCarryPosition(t *testing.T) {
 		{name: "at", src: "@", wantOffset: 0, wantLine: 1, wantCol: 1},
 		{name: "hash", src: "#", wantOffset: 0, wantLine: 1, wantCol: 1},
 		{name: "backslash", src: "\\", wantOffset: 0, wantLine: 1, wantCol: 1},
-		{name: "single quote forbidden", src: "'a'", wantOffset: 0, wantLine: 1, wantCol: 1},
 		{name: "backtick forbidden", src: "`x`", wantOffset: 0, wantLine: 1, wantCol: 1},
 		{name: "question forbidden", src: "?", wantOffset: 0, wantLine: 1, wantCol: 1},
 		{name: "second line position", src: "if\n$", wantOffset: 3, wantLine: 2, wantCol: 1},
@@ -621,7 +620,8 @@ func TestKindStringCoversReserved(t *testing.T) {
 }
 
 func TestScanRejectsNonDecimalNumbers(t *testing.T) {
-	// T2: decimal-only ints; hex, float, rune literals are positioned errors.
+	// T2: decimal-only ints; hex and float attempts are positioned errors.
+	// T17: single quotes are string literals (no rune category remains).
 	cases := []struct {
 		name       string
 		src        string
@@ -636,8 +636,6 @@ func TestScanRejectsNonDecimalNumbers(t *testing.T) {
 		{name: "float exponent", src: "1e3", wantOffset: 0, wantLine: 1, wantCol: 1},
 		{name: "float exponent upper", src: "1E3", wantOffset: 0, wantLine: 1, wantCol: 1},
 		{name: "float second line", src: "x\n1.5", wantOffset: 2, wantLine: 2, wantCol: 1},
-		{name: "rune literal", src: "'a'", wantOffset: 0, wantLine: 1, wantCol: 1},
-		{name: "rune after ident", src: "x 'a'", wantOffset: 2, wantLine: 1, wantCol: 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -689,7 +687,8 @@ func TestScanStringInvalidEscapes(t *testing.T) {
 
 func TestScanReservedHostileSurface(t *testing.T) {
 	// T4: hostile surface is ONE Reserved Kind, never Ident.
-	words := []string{"func", "import", "package", "go", "defer", "chan", "load", "def", "lambda", "spawn", "race", "cancel", "await", "yield", "class", "global", "nonlocal", "async"}
+	// T17: `def` left the surface (now the Def keyword for function definitions).
+	words := []string{"func", "import", "package", "go", "defer", "chan", "load", "lambda", "spawn", "race", "cancel", "await", "yield", "class", "global", "nonlocal", "async"}
 	for _, w := range words {
 		t.Run(w, func(t *testing.T) {
 			toks := scanKinds(t, w)

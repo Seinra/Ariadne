@@ -54,6 +54,7 @@ import (
 // Rule names carried by Error.Rule (S4 shape).
 const (
 	RuleUnboundCallable = "unbound-callable"
+	RuleArityMismatch   = "arity-mismatch"
 	RuleNotIterable     = "not-iterable"
 	RuleCondNotBool     = "condition-not-bool"
 	RuleTypeError       = "type-error"
@@ -94,6 +95,13 @@ const printBuiltin = "print"
 // runtime (gap L19, vigente): exactly 1 argument, anything else is a
 // positioned type-error naming len. No registry, no comprehensions.
 const lenBuiltin = "len"
+
+// rangeBuiltin is the third builtin (T17, S2): range(stop) /
+// range(start, stop) / range(start, stop, step) builds the
+// Starlark-style integer list. Like print/len it is gated by the same
+// allow hook (deny → unbound-callable) with arity 1..3 and int
+// operands owned by the runtime. No registry, no dispatch.
+const rangeBuiltin = "range"
 
 // TijeraLimit caps any Run emission (16 KiB, bytes). Verbatim Astrin
 // piso (internal/weave/router.go:13): the same bound the direct path carries,
@@ -179,6 +187,15 @@ func renderValue(value Value, lines lexer.LineTable, span lexer.Span) (string, e
 			parts = append(parts, strconv.Quote(key)+": "+rendered)
 		}
 		return "{" + strings.Join(parts, ", ") + "}", nil
+	case Func:
+		// Functions are call-only values (T17): a program whose
+		// value is a function refuses at emission with the same
+		// type-error shape as every other render fault.
+		return "", &Error{Rule: RuleTypeError,
+			Msg:  fmt.Sprintf("cannot render function value (rule: %s)", RuleTypeError),
+			Pos:  lines.Resolve(span.Start),
+			Span: span,
+		}
 	default:
 		// Unreachable today: every Value kind the language builds
 		// has an explicit case above. A future kind that reaches
@@ -215,6 +232,32 @@ type Bool bool
 
 func (Bool) valueNode() {}
 
+// FuncParam is one bound `def` parameter (T17): the name plus its
+// default value (evaluated once, at definition time, in the defining
+// scope). HasDefault false marks a required parameter.
+type FuncParam struct {
+	Name       string
+	Default    Value
+	HasDefault bool
+}
+
+// Func is a user-defined function value (T17, S2): parameters with
+// defaults, the body Block, and the defining scope as closure — so
+// recursion and nested definitions resolve through the same chain
+// that bound the name. Functions are call-only values: rendering
+// one refuses with rule type-error. ID is the definition-event
+// identity (minted per `def` execution): copies of one binding
+// compare equal, distinct definitions never do — `==` on functions
+// is identity, never a refusal.
+type Func struct {
+	Params  []FuncParam
+	Body    *parser.Block
+	Closure *frame
+	ID      uint64
+}
+
+func (Func) valueNode() {}
+
 // Nil is the nil value.
 type Nil struct{}
 
@@ -247,6 +290,8 @@ func typeName(value Value) string {
 		return "list"
 	case Dict:
 		return "dict"
+	case Func:
+		return "function"
 	default:
 		return "unknown"
 	}
@@ -258,13 +303,35 @@ func typeName(value Value) string {
 // rendered final value). lines is the shared table over the Run src:
 // every fault resolves through it. Evaluation is single-threaded by
 // construction; the machine is never shared.
+// frame is one lexical scope (T17): the top frame holds globals,
+// each call pushes a child whose parent is the defining scope
+// (closures capture it). Assignment always writes the current frame
+// (Starlark local); lookup walks outward. For bodies and blocks share
+// the current frame — no scope of their own.
+type frame struct {
+	parent *frame
+	vars   map[string]Value
+}
+
+// lookup resolves a name outward from the current frame.
+func (state *machine) lookup(name string) (Value, bool) {
+	for scope := state.cur; scope != nil; scope = scope.parent {
+		if value, ok := scope.vars[name]; ok {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
 type machine struct {
 	ctx     context.Context
 	tracker *budget.Tracker
 	allow   func(string) bool
-	bound   map[string]Value
+	top     *frame
+	cur     *frame
 	prints  []string
 	lines   lexer.LineTable
+	funcSeq uint64
 }
 
 // fail builds a positioned evaluation refusal through the machine
@@ -392,9 +459,10 @@ func Run(ctx context.Context, src string, prog *parser.Program, host checker.Hos
 		ctx:     ctx,
 		tracker: budget.New(limit, src),
 		allow:   host.Allow,
-		bound:   make(map[string]Value),
+		top:     &frame{vars: make(map[string]Value)},
 		lines:   lines,
 	}
+	state.cur = state.top
 	value, err := state.evalProgram(prog)
 	if err != nil {
 		return fail(Result{}, state.tracker, err)
@@ -463,6 +531,10 @@ func (state *machine) evalNode(node parser.Stmt) (Value, error) {
 		return state.evalFor(typed)
 	case *parser.CallExpr:
 		return state.evalCall(typed)
+	case *parser.AssignStmt:
+		return state.evalAssign(typed)
+	case *parser.DefStmt:
+		return state.evalDef(typed)
 	case *parser.Ident:
 		return state.evalIdent(typed)
 	case *parser.IntLit:
@@ -479,8 +551,12 @@ func (state *machine) evalNode(node parser.Stmt) (Value, error) {
 		return state.evalUnary(typed)
 	case *parser.ListLit:
 		return state.evalList(typed)
+	case *parser.ListComp:
+		return state.evalListComp(typed)
 	case *parser.DictLit:
 		return state.evalDict(typed)
+	case *parser.DictComp:
+		return state.evalDictComp(typed)
 	case *parser.IndexExpr:
 		return state.evalIndex(typed)
 	default:
@@ -525,28 +601,97 @@ func (state *machine) evalIf(stmt *parser.IfStmt) (Value, error) {
 	return state.evalNode(stmt.Else)
 }
 
+// elemsOf materializes the iteration values of a `for`/comprehension
+// iterable (T17): ints keep the legacy 0..n-1 range (F6 intacto),
+// lists yield their elements left to right, dicts yield their keys in
+// sorted order (maps carry no order; sorted is deterministic).
+// Anything else stays rule not-iterable. The int range grows
+// incrementally with one Step plus one slot-plus-int Alloc per
+// element (mirroring evalRange), so hostile spans fail closed on
+// quota instead of preallocating the full range. Callers propagate
+// quota refusals unchanged.
+func (state *machine) elemsOf(iter Value, span lexer.Span) ([]Value, error) {
+	switch typed := iter.(type) {
+	case Int:
+		if typed <= 0 {
+			return nil, nil
+		}
+		// Int ranges are handled lazily by evalFor/evalClauses
+		// (no materialization, no extra quota beyond the
+		// per-iteration binding/body charges), so this branch
+		// only sees small spans in practice. Grow incrementally
+		// without a typed cap to avoid a huge preallocation
+		// panicking before any quota trips.
+		var elems []Value
+		for counter := int64(0); counter < int64(typed); counter++ {
+			elems = append(elems, Int(counter))
+		}
+		return elems, nil
+	case List:
+		return []Value(typed), nil
+	case Dict:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		elems := make([]Value, 0, len(keys))
+		for _, key := range keys {
+			elems = append(elems, String(key))
+		}
+		return elems, nil
+	default:
+		return nil, state.fail(RuleNotIterable,
+			fmt.Sprintf("for iterable must be int, list or dict, got %s (rule: %s)", typeName(iter), RuleNotIterable),
+			span)
+	}
+}
+
 func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 	iter, err := state.evalNode(stmt.Iter)
 	if err != nil {
 		return nil, err
 	}
-	total, ok := iter.(Int)
-	if !ok {
-		return nil, state.fail(RuleNotIterable,
-			fmt.Sprintf("for iterable must be int, got %s (rule: %s)", typeName(iter), RuleNotIterable),
-			stmt.Iter.NodeSpan())
-	}
 	name := stmt.Var.Name
-	previous, hadPrevious := state.bound[name]
+	previous, hadPrevious := state.cur.vars[name]
 	result := Value(Nil{})
-	for counter := int64(0); counter < int64(total); counter++ {
+	// Int ranges iterate lazily (0..n-1) without materializing
+	// the full slice: hostile spans fail closed via the
+	// per-iteration binding/body quota instead of OOMing in
+	// elemsOf before any Step/Alloc trips.
+	if count, ok := iter.(Int); ok {
+		if count > 0 {
+			for counter := int64(0); counter < int64(count); counter++ {
+				if err := state.tracker.Alloc(state.ctx, stmt.Var.Span, int64(len(name))+budget.BindingOverhead); err != nil {
+					return nil, err
+				}
+				state.cur.vars[name] = Int(counter)
+				body, err := state.evalNode(stmt.Body)
+				if err != nil {
+					return nil, err
+				}
+				result = body
+			}
+		}
+		if hadPrevious {
+			state.cur.vars[name] = previous
+		} else {
+			delete(state.cur.vars, name)
+		}
+		return result, nil
+	}
+	elems, fail := state.elemsOf(iter, stmt.Iter.NodeSpan())
+	if fail != nil {
+		return nil, fail
+	}
+	for _, elem := range elems {
 		// Every iteration writes a fresh binding: charge len(name)
 		// plus the map-entry overhead. The restore below reuses the
 		// entry and charges nothing.
 		if err := state.tracker.Alloc(state.ctx, stmt.Var.Span, int64(len(name))+budget.BindingOverhead); err != nil {
 			return nil, err
 		}
-		state.bound[name] = Int(counter)
+		state.cur.vars[name] = elem
 		body, err := state.evalNode(stmt.Body)
 		if err != nil {
 			return nil, err
@@ -554,9 +699,9 @@ func (state *machine) evalFor(stmt *parser.ForStmt) (Value, error) {
 		result = body
 	}
 	if hadPrevious {
-		state.bound[name] = previous
+		state.cur.vars[name] = previous
 	} else {
-		delete(state.bound, name)
+		delete(state.cur.vars, name)
 	}
 	return result, nil
 }
@@ -621,22 +766,231 @@ func (state *machine) evalCall(call *parser.CallExpr) (Value, error) {
 				call.Span)
 		}
 	}
+	if name == rangeBuiltin {
+		return state.evalRange(call)
+	}
+	// T17: program-defined functions resolve through the scope
+	// chain (closure first, never the registry). A known non-function
+	// value in call position is an interior type-error — prevuelo
+	// refuses it first with the same rule, and eval never trusts the
+	// caller to have checked.
+	if value, ok := state.lookup(name); ok {
+		if fn, ok := value.(Func); ok {
+			return state.evalFuncCall(call, fn)
+		}
+		return nil, state.fail(RuleTypeError,
+			fmt.Sprintf("%q is not callable, got %s (rule: %s)", name, typeName(value), RuleTypeError),
+			call.Func.Span)
+	}
 	for _, arg := range call.Args {
 		if _, err := state.evalNode(arg); err != nil {
+			return nil, err
+		}
+	}
+	for _, kw := range call.Kwargs {
+		if _, err := state.evalNode(kw.Value); err != nil {
 			return nil, err
 		}
 	}
 	return Nil{}, nil
 }
 
+// evalRange builds the Starlark-style integer list (T17, S2):
+// range(stop), range(start, stop), range(start, stop, step). The
+// list grows incrementally with one Step and one slot-plus-int Alloc
+// per element, so hostile spans fail closed on quota instead of
+// materializing — never a precomputed giant. Zero step is a
+// positioned type-error; empty spans yield [].
+func (state *machine) evalRange(call *parser.CallExpr) (Value, error) {
+	if len(call.Args) < 1 || len(call.Args) > 3 {
+		return nil, state.fail(RuleTypeError,
+			fmt.Sprintf("range needs 1-3 arguments, got %d (rule: %s)", len(call.Args), RuleTypeError),
+			call.Span)
+	}
+	bounds := make([]int64, len(call.Args))
+	for idx, arg := range call.Args {
+		value, err := state.evalNode(arg)
+		if err != nil {
+			return nil, err
+		}
+		number, ok := value.(Int)
+		if !ok {
+			return nil, state.fail(RuleTypeError,
+				fmt.Sprintf("range args must be int, got %s (rule: %s)", typeName(value), RuleTypeError),
+				arg.NodeSpan())
+		}
+		bounds[idx] = int64(number)
+	}
+	start, stop, step := int64(0), bounds[0], int64(1)
+	if len(bounds) >= 2 {
+		start, stop = bounds[0], bounds[1]
+	}
+	if len(bounds) == 3 {
+		step = bounds[2]
+	}
+	if step == 0 {
+		return nil, state.fail(RuleTypeError,
+			fmt.Sprintf("range step cannot be zero (rule: %s)", RuleTypeError),
+			call.Span)
+	}
+	out := List{}
+	for value := start; (step > 0 && value < stop) || (step < 0 && value > stop); value += step {
+		// One step per element keeps the quota exact on long
+		// spans; one slot-plus-int keeps Mem exact. Overflow of
+		// value wraps, but the step quota trips first — every
+		// iteration spends one.
+		if err := state.tracker.Step(state.ctx, call.Span); err != nil {
+			return nil, err
+		}
+		if err := state.tracker.Alloc(state.ctx, call.Span, budget.ListSlotBytes+budget.IntBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, Int(value))
+	}
+	return out, nil
+}
+
 func (state *machine) evalIdent(ident *parser.Ident) (Value, error) {
-	value, ok := state.bound[ident.Name]
+	value, ok := state.lookup(ident.Name)
 	if !ok {
 		return nil, state.fail(RuleUndefinedName,
 			fmt.Sprintf("undefined name %q (rule: %s)", ident.Name, RuleUndefinedName),
 			ident.Span)
 	}
 	return value, nil
+}
+
+// evalAssign runs `name = value` (T17, S2): the value evaluates in
+// the current scope, then binds there — at top level that is a
+// global. Every write charges its binding (name bytes plus the
+// map-entry overhead, mirroring the for-binding); the statement value
+// is the assigned value, so `result = {...}` yields the dict.
+func (state *machine) evalAssign(stmt *parser.AssignStmt) (Value, error) {
+	value, err := state.evalNode(stmt.Value)
+	if err != nil {
+		return nil, err
+	}
+	if err := state.tracker.Alloc(state.ctx, stmt.Target.Span, int64(len(stmt.Target.Name))+budget.BindingOverhead); err != nil {
+		return nil, err
+	}
+	state.cur.vars[stmt.Target.Name] = value
+	return value, nil
+}
+
+// evalDef runs `def name(params) { body }` (T17, S2): defaults
+// evaluate once in the defining scope, the function captures it as
+// closure, and the name binds there — before any call, so recursion
+// resolves. Redefinition overwrites. The statement value is nil.
+func (state *machine) evalDef(stmt *parser.DefStmt) (Value, error) {
+	params := make([]FuncParam, 0, len(stmt.Params))
+	for _, param := range stmt.Params {
+		bound := FuncParam{Name: param.Name.Name}
+		if param.Default != nil {
+			value, err := state.evalNode(param.Default)
+			if err != nil {
+				return nil, err
+			}
+			bound.Default, bound.HasDefault = value, true
+		}
+		params = append(params, bound)
+	}
+	if err := state.tracker.Alloc(state.ctx, stmt.Name.Span, int64(len(stmt.Name.Name))+budget.BindingOverhead); err != nil {
+		return nil, err
+	}
+	state.funcSeq++
+	state.cur.vars[stmt.Name.Name] = Func{Params: params, Body: stmt.Body, Closure: state.cur, ID: state.funcSeq}
+	return Nil{}, nil
+}
+
+// evalFuncCall invokes a user function (T17, S2): positionals fill
+// parameters left to right, keywords match by name in any order,
+// defaults fill the rest. The call runs in a child of the defining
+// closure, so recursion and nesting resolve; the body value (last
+// statement, nil when empty) is the return. Count faults (too many
+// positionals, missing required) are interior arity-mismatch —
+// prevuelo pins the same shapes first with the same rule, and eval
+// never trusts the caller to have checked. Name faults (unknown or
+// duplicate keywords) stay type-error, mirroring prevuelo exactly.
+func (state *machine) evalFuncCall(call *parser.CallExpr, fn Func) (Value, error) {
+	if len(call.Args) > len(fn.Params) {
+		return nil, state.fail(RuleArityMismatch,
+			fmt.Sprintf("%q takes %s, got %d arguments (rule: %s)", call.Func.Name, funcExpectation(fn), len(call.Args)+len(call.Kwargs), RuleArityMismatch),
+			call.Span)
+	}
+	matched := make([]Value, len(fn.Params))
+	filled := make([]bool, len(fn.Params))
+	for idx, arg := range call.Args {
+		value, err := state.evalNode(arg)
+		if err != nil {
+			return nil, err
+		}
+		matched[idx], filled[idx] = value, true
+	}
+	for _, kw := range call.Kwargs {
+		idx := -1
+		for paramIdx, param := range fn.Params {
+			if param.Name == kw.Name.Name {
+				idx = paramIdx
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, state.fail(RuleTypeError,
+				fmt.Sprintf("%q got an unknown keyword argument %q (rule: %s)", call.Func.Name, kw.Name.Name, RuleTypeError),
+				kw.Name.Span)
+		}
+		if filled[idx] {
+			return nil, state.fail(RuleTypeError,
+				fmt.Sprintf("%q got duplicate argument %q (rule: %s)", call.Func.Name, kw.Name.Name, RuleTypeError),
+				kw.Name.Span)
+		}
+		value, err := state.evalNode(kw.Value)
+		if err != nil {
+			return nil, err
+		}
+		matched[idx], filled[idx] = value, true
+	}
+	for idx, param := range fn.Params {
+		if filled[idx] {
+			continue
+		}
+		if !param.HasDefault {
+			return nil, state.fail(RuleArityMismatch,
+				fmt.Sprintf("%q takes %s, got %d arguments (rule: %s)", call.Func.Name, funcExpectation(fn), len(call.Args)+len(call.Kwargs), RuleArityMismatch),
+				call.Span)
+		}
+		matched[idx] = param.Default
+	}
+	saved := state.cur
+	state.cur = &frame{parent: fn.Closure, vars: make(map[string]Value)}
+	defer func() { state.cur = saved }()
+	for idx, param := range fn.Params {
+		if err := state.tracker.Alloc(state.ctx, call.Span, int64(len(param.Name))+budget.BindingOverhead); err != nil {
+			return nil, err
+		}
+		state.cur.vars[param.Name] = matched[idx]
+	}
+	return state.evalNode(fn.Body)
+}
+
+// funcExpectation renders the accepted range of a bound function:
+// one number for exact counts, min-max for defaulted tails.
+func funcExpectation(fn Func) string {
+	required := 0
+	for _, param := range fn.Params {
+		if !param.HasDefault {
+			required++
+			continue
+		}
+		break
+	}
+	if required == len(fn.Params) {
+		if len(fn.Params) == 1 {
+			return "1 argument"
+		}
+		return fmt.Sprintf("%d arguments", len(fn.Params))
+	}
+	return fmt.Sprintf("%d-%d arguments", required, len(fn.Params))
 }
 
 func (state *machine) evalInt(lit *parser.IntLit) (Value, error) {
@@ -649,9 +1003,14 @@ func (state *machine) evalInt(lit *parser.IntLit) (Value, error) {
 	return Int(number), nil
 }
 
+// stringEscapes is the single pinned escape table both string styles
+// share (lexer.scanString admits exactly these; decodedLen mirrors the
+// scan). Both quote escapes work in both styles, Starlark-like, so
+// 'it\'s' and "say \"hi\"" evaluate without a style-dependent arm.
 var stringEscapes = map[byte]byte{
 	'\\': '\\',
 	'"':  '"',
+	'\'': '\'',
 	'n':  '\n',
 	't':  '\t',
 	'r':  '\r',
@@ -738,6 +1097,156 @@ func (state *machine) evalDict(lit *parser.DictLit) (Value, error) {
 // appended here, so wording and span source stay in one place.
 func (state *machine) indexFail(format string, span lexer.Span, args ...any) *Error {
 	return state.fail(RuleTypeError, fmt.Sprintf(format+" (rule: %s)", append(args, RuleTypeError)...), span)
+}
+
+// evalListComp builds `[elem for ... if ...]` (T17, S2): clauses
+// expand left to right in a discarded child frame, so comp bindings
+// never leak; each passing tuple evaluates Elem once, in order.
+// Slots charge per produced element (ListSlotBytes); element values
+// charge through their own evalNode.
+func (state *machine) evalListComp(comp *parser.ListComp) (Value, error) {
+	out := List{}
+	err := state.evalClauses(comp.Clauses, 0, func() error {
+		if err := state.tracker.Step(state.ctx, comp.Elem.NodeSpan()); err != nil {
+			return err
+		}
+		elem, err := state.evalNode(comp.Elem)
+		if err != nil {
+			return err
+		}
+		if err := state.tracker.Alloc(state.ctx, comp.Elem.NodeSpan(), budget.ListSlotBytes); err != nil {
+			return err
+		}
+		out = append(out, elem)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// evalDictComp builds `{key: value for ... if ...}` (T17, S2): keys
+// must evaluate to strings (dicts are str-keyed); duplicates keep
+// the last value in source order. Entries charge their key bytes
+// plus the map-entry overhead each, mirroring dict literals.
+func (state *machine) evalDictComp(comp *parser.DictComp) (Value, error) {
+	out := Dict{}
+	err := state.evalClauses(comp.Clauses, 0, func() error {
+		if err := state.tracker.Step(state.ctx, comp.Key.NodeSpan()); err != nil {
+			return err
+		}
+		keyValue, err := state.evalNode(comp.Key)
+		if err != nil {
+			return err
+		}
+		name, ok := keyValue.(String)
+		if !ok {
+			return state.fail(RuleTypeError,
+				fmt.Sprintf("dict key must be string, got %s (rule: %s)", typeName(keyValue), RuleTypeError),
+				comp.Key.NodeSpan())
+		}
+		value, err := state.evalNode(comp.Value)
+		if err != nil {
+			return err
+		}
+		if err := state.tracker.Alloc(state.ctx, comp.Key.NodeSpan(), int64(len(string(name)))+budget.DictEntryOverhead); err != nil {
+			return err
+		}
+		out[string(name)] = value
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// evalClauses expands the cartesian product of comprehension clauses
+// (T17): clause idx binds each value of its iterable — skipping
+// tuples whose `if` filter is false — then recurses into later
+// clauses; past the last clause, yield produces one element. Each
+// level pushes a child frame over the defining scope and discards it
+// after, so comp bindings never leak. A non-bool filter refuses with
+// rule condition-not-bool, mirroring `if`.
+func (state *machine) evalClauses(clauses []*parser.CompClause, idx int, yield func() error) error {
+	if idx == len(clauses) {
+		return yield()
+	}
+	clause := clauses[idx]
+	iter, err := state.evalNode(clause.Iter)
+	if err != nil {
+		return err
+	}
+	// Int ranges expand lazily without materializing: hostile
+	// spans fail closed via per-iteration binding/yield quota
+	// instead of OOMing in elemsOf before any Step/Alloc trips.
+	if count, ok := iter.(Int); ok {
+		saved := state.cur
+		state.cur = &frame{parent: saved, vars: make(map[string]Value)}
+		defer func() { state.cur = saved }()
+		name := clause.Var.Name
+		if count > 0 {
+			for counter := int64(0); counter < int64(count); counter++ {
+				if err := state.tracker.Alloc(state.ctx, clause.Var.Span, int64(len(name))+budget.BindingOverhead); err != nil {
+					return err
+				}
+				state.cur.vars[name] = Int(counter)
+				if clause.If != nil {
+					cond, err := state.evalNode(clause.If)
+					if err != nil {
+						return err
+					}
+					guard, ok := cond.(Bool)
+					if !ok {
+						return state.fail(RuleCondNotBool,
+							fmt.Sprintf("comprehension condition must be bool, got %s (rule: %s)", typeName(cond), RuleCondNotBool),
+							clause.If.NodeSpan())
+					}
+					if !bool(guard) {
+						continue
+					}
+				}
+				if err := state.evalClauses(clauses, idx+1, yield); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	elems, fail := state.elemsOf(iter, clause.Iter.NodeSpan())
+	if fail != nil {
+		return fail
+	}
+	saved := state.cur
+	state.cur = &frame{parent: saved, vars: make(map[string]Value)}
+	defer func() { state.cur = saved }()
+	name := clause.Var.Name
+	for _, elem := range elems {
+		if err := state.tracker.Alloc(state.ctx, clause.Var.Span, int64(len(name))+budget.BindingOverhead); err != nil {
+			return err
+		}
+		state.cur.vars[name] = elem
+		if clause.If != nil {
+			cond, err := state.evalNode(clause.If)
+			if err != nil {
+				return err
+			}
+			guard, ok := cond.(Bool)
+			if !ok {
+				return state.fail(RuleCondNotBool,
+					fmt.Sprintf("comprehension condition must be bool, got %s (rule: %s)", typeName(cond), RuleCondNotBool),
+					clause.If.NodeSpan())
+			}
+			if !bool(guard) {
+				continue
+			}
+		}
+		if err := state.evalClauses(clauses, idx+1, yield); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (state *machine) evalIndex(expr *parser.IndexExpr) (Value, error) {
@@ -863,6 +1372,24 @@ func (state *machine) evalArithmetic(expr *parser.BinaryExpr, left Value) (Value
 			}
 		}
 	}
+	// T17: Starlark-style repetition covers the flood shape
+	// (`'y' * 1000`). Either side may be the string; a non-positive
+	// count yields the empty string (never a fault); the materialized
+	// bytes charge exactly like a concat, saturating the need past
+	// int64 range so hostile counts fail closed on quota, not on
+	// wrap-around.
+	if expr.Op == lexer.Star {
+		if first, ok := left.(String); ok {
+			if second, ok := right.(Int); ok {
+				return state.repeatString(expr.Span, string(first), int64(second))
+			}
+		}
+		if first, ok := left.(Int); ok {
+			if second, ok := right.(String); ok {
+				return state.repeatString(expr.Span, string(second), int64(first))
+			}
+		}
+	}
 	first, ok := left.(Int)
 	if !ok {
 		return nil, state.fail(RuleTypeError,
@@ -947,10 +1474,29 @@ func (state *machine) evalUnary(expr *parser.UnaryExpr) (Value, error) {
 	}
 }
 
-// valuesEqual compares values: same-kind scalars by value, nil by
+// repeatString materializes `text * count` (T17, S2): count <= 0
+// yields the empty string; otherwise the full new length charges
+// once against Mem before building, so hostile counts fail closed
+// with rule mem-exceeded naming the limit and the need.
+func (state *machine) repeatString(span lexer.Span, text string, count int64) (Value, error) {
+	if count <= 0 || len(text) == 0 {
+		return String(""), nil
+	}
+	need := int64(len(text)) * count
+	if count != 0 && need/count != int64(len(text)) {
+		need = int64(^uint64(0) >> 1)
+	}
+	if err := state.tracker.Alloc(state.ctx, span, need); err != nil {
+		return nil, err
+	}
+	return String(strings.Repeat(text, int(count))), nil
+}
+
 // kind, and compounds deeply by value (T11, S2). Lists and dicts are
 // immutable trees — no cycles possible — so reflect.DeepEqual is
-// deterministic. Cross-kind pairs are unequal (so != holds).
+// deterministic. Functions compare by definition-event identity (never
+// a refusal, so `==` stays total and prevuelo needs no new rule).
+// Cross-kind pairs are unequal (so != holds).
 func valuesEqual(left, right Value) bool {
 	switch first := left.(type) {
 	case Int:
@@ -965,6 +1511,9 @@ func valuesEqual(left, right Value) bool {
 	case Nil:
 		_, ok := right.(Nil)
 		return ok
+	case Func:
+		second, ok := right.(Func)
+		return ok && first.ID == second.ID
 	case List:
 		second, ok := right.(List)
 		return ok && reflect.DeepEqual([]Value(first), []Value(second))
