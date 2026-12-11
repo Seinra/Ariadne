@@ -11,6 +11,12 @@ res, tr, _ := runtime.Run(ctx, `{ "hi" }`, prog, host, limit)
 // tr.ID() cites this exact execution; tr.Outcome == "ok"
 ```
 
+The snippet above is illustrative (it omits host/limit setup): the
+runnable form of every example on this page lives in
+`internal/runtime/example_syntax_test.go` (`ExampleRun_*`, executed
+by `go test` in CI), so documented outputs cannot drift from the
+implementation.
+
 Emission joins prints with the rendered final value, no separators:
 `{ print(len([10, 20])) }` emits `"2nil"` (print `"2"` + final nil).
 
@@ -40,7 +46,7 @@ Prereqs: Go 1.27.3, `CGO_ENABLED=0`, module `github.com/Seinra/ariadne`.
 | --- | --- | --- |
 | `=` | `name = value` | Declares and assigns in one step (no `:=`); top-level creates a global; reassignment needs no rule; use-before-assign is `undefined-name` |
 | Comprehension | `[f(x) for x in xs if p(x)]`, `{k: v for ...}`, double `for` | List and dict; nested; each `for` may carry one `if`; bindings never leak |
-| `for` | `for x in xs { }` | `xs` is an int (`0..n-1`), a list (elements), or a dict (keys, sorted); block-only (F6 intacto) |
+| `for` | `for x in xs { }` | `xs` is an int (`0..n-1`), a list (elements), or a dict (keys, sorted); block-only (a top-level `for` is rejected) |
 | `range()` | `range(stop)` / `range(start, stop)` / `range(start, stop, step)` | Starlark-style; arity 1..3 pinned; zero step is a typed error |
 | `def` | `def f(a, b=2) { }` (colon after `)` tolerated) | Positional, defaulted, and keyword params (names must be unique, `rule: def`); kwargs by name any order; recursion; body value (last expr) is the return; `*args`/`**kwargs` not supported |
 | Call | `name(args)` / `name(a=1)` | Arity/types checked against the host registry (`Host{Sigs}`); kwargs match `def` params by name (builtins stay positional-only); unlisted callees stay allow-gated, evaluated left to right |
@@ -61,7 +67,7 @@ with a positioned, word-specific error anywhere they appear.
 
 ## Errors
 
-Every failure is a typed error naming its rule (S4 shape). Pre-flight
+Every failure is a typed error naming its rule. Pre-flight
 rejections come from the checker, quota refusals from the budget,
 evaluation faults from the runtime — distinguishable with `errors.As`.
 Positions are real: every error carries the byte offset and span plus
@@ -124,7 +130,7 @@ Every run emits a canonical artifact for receipts to cite:
 - `SourceHash`/`SourceLen`: sha256 and length of the source (never the text).
 - `Steps`/`Mem`/`Out`: consumed quotas, exact.
 - `Output`/`Truncated`: the Tijera-bounded emission and its flag.
-- `Outcome`: `ok`, or the S4 rule that stopped the run.
+- `Outcome`: `ok`, or the rule that stopped the run.
 - `Version`: the `LangVersion` stamp (`0.1.0`).
 
 `Trace.ID()` is the binding digest over a fixed-order, length-prefixed
@@ -141,8 +147,8 @@ Type, Required}` with types `int str bool nil list dict float any`;
 only fully-known argument types are checked (literals, `for`-bound idents
 as `int`, calls as `nil` except `len` as `int` — the rest skips, never a
 false positive). A callee with no entry stays a runtime gate (allow
-decides): an allowed call evaluates its args and yields `nil`, exactly
-like T14. Dispatch (S5-exec, T18): `Impls` carries the runnable
+decides): an allowed call evaluates its args and yields `nil`.
+Dispatch (host function calls): `Impls` carries the runnable
 implementations (`Provider`: `func(ctx, args, kwargs) (Value, error)`,
 sync, honoring cancellation through the run context). An allowed call
 to a registered name invokes its provider and yields the returned
@@ -158,7 +164,7 @@ done context fails closed before the provider runs. Returns are
 data-only (`Func` or foreign values refuse); a Go-nil return coerces
 to `nil`. The trace cites each dispatch via its consumed steps plus
 the outcome — tool names and inputs never enter the artifact (hashes
-and lengths only, S7). Provider-side JSON crosses through
+and lengths only). Provider-side JSON crosses through
 `ValueFromJSON` (exact-or-refuse): decoded with `json.Number`
 (never float64), numbers convert only when integral and in int64
 range — parsed digit-by-digit, so hostile magnitudes refuse in
@@ -182,8 +188,8 @@ duplicate keywords refuse with `type-error`, missing required params
 with `arity-mismatch`. Keyword arguments on builtins still refuse with
 `type-error` —
 no silent drop. Calling a bound non-function (a variable or loop
-binding) refuses with `type-error` in prevuelo; unknown names stay
-allow-gated (S5 dispatch owns them, never this rule).
+binding) refuses with `type-error` in pre-flight; unknown names stay
+allow-gated (host dispatch owns them, never this rule).
 `Check` validates the registry itself first, in sorted-key order:
 a `Sig`
 that places a required param after an optional one is a host bug and
@@ -198,7 +204,7 @@ before any program check runs.
 | `tools.*` allowed | Runs, yields provider value | Registry entry required for dispatch (`WeaveSigs` mirrors `domains`/`manifest`/`schema`/`execute`); known tool without `Impl` fails `host-failure`, never silent nil |
 | `tools.*` denied | Typed reject `unbound-callable` | Check + eval double-gate |
 | `len(x)`, indexing, dict/list literals | Runs | Since 0.1.0 surface |
-| `=` top-level + globals | Runs | Creates and reassigns; sequential prevuelo |
+| `=` top-level + globals | Runs | Creates and reassigns; sequential pre-flight |
 | Comprehensions (list+dict, nested, `if`) | Runs | Bindings never leak; non-bool filters refuse |
 | `for` over list/dict + `range()` | Runs | Dicts iterate sorted keys; `range()` is Starlark-style 1–3 args |
 | `def` + calls (defaults, kwargs, recursion) | Runs | Last expr returns; `execute(tool, input)` dispatches against registry + provider |
@@ -207,7 +213,7 @@ before any program check runs.
 | Host JSON payloads | Coerce-or-refuse | `ValueFromJSON`: exact integrals convert, fractional/oversize/trailing refuse with `type-error` |
 | Dotted calls (`tools.*`), `import`, `load` | Typed reject | Methods stay rejected; bare-name weave tools (`domains`, `manifest`, `schema`, `execute`) dispatch with effects via `Impls` |
 | Floats | Typed reject | Not in the minimal surface |
-| Full Astrin weave scripts | Mostly run | `tools.*` chains parse, check, and dispatch once `Impls` land; bare-name `domains`/`manifest`/`schema`/`execute` wired since T18 |
+| Full Astrin weave scripts | Mostly run | `tools.*` chains parse and check; with `Impls` registered they dispatch, including bare-name `domains`/`manifest`/`schema`/`execute` |
 
 ## Legend
 
@@ -217,16 +223,3 @@ before any program check runs.
 - *Tijera*: the 16 KiB emission cap with its verbatim marker.
 - *Trace*: the citable per-run artifact; *receipts* quote its ID.
 - *Allow hook*: `Host.Allow func(tool string) bool` gating calls; nil opens all. *Registry*: `Host{Sigs map[string]Sig}` with `Sig{Params}` — see Host registry above.
-
-## Checklist
-
-- [ ] My script parses: no reserved words, `for` only inside blocks.
-- [ ] Every call is allowed or intentionally denied (typed reject, not a crash).
-- [ ] Quotas fit the job: steps for nodes, mem for bytes, out for emission.
-- [ ] I cite `Trace.ID()`, never raw source, in receipts.
-
-## Next step
-
-S5 dispatch landed (T18): the four weave tools dispatch through
-`Impls` against `WeaveSigs`. Cite `Trace.ID()` from receipts as
-execution evidence.
