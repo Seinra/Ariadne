@@ -27,31 +27,35 @@ Prereqs: Go 1.27.3, `CGO_ENABLED=0`, module `github.com/Seinra/ariadne`.
 | Value | Literal | Notes |
 | --- | --- | --- |
 | Int | `42`, decimal only | 64-bit; hex/float/runes rejected |
-| String | `"a\nb"` (`\\ \" \n \t \r`) | Raw when rendered (no quotes); bytes, not runes |
+| String | `"a\nb"` or `'a\nb'` (same escapes `\\ \' \" \n \t \r`) | Raw when rendered (no quotes); bytes, not runes; both quote styles evaluate identically |
 | Bool | `true`, `false` | Only strict bools in `if` |
 | Nil | `nil` | Empty program and empty block yield nil |
 | List | `[1, 2]` | Immutable; renders `[1 2]` |
 | Dict | `{"a": 1}` | String keys only; renders `{"a": 1}`, keys sorted |
+| Function | `def f(a) { a }` (no literal form) | Call-only value; rendering one refuses with `type-error` |
 
 ## Surface: what exists
 
 | Form | Shape | Notes |
 | --- | --- | --- |
-| Block | `{ stmt1 stmt2 }` | Value is the last statement |
-| `if` | `if cond { }` (cond must be Bool) | No else; yields nil when skipped |
-| `for` | `for x in N { }` | `N` is an int, range `0..n-1`; block-only; `n<=0` runs zero times |
-| Call | `name(args)` | Arity/types checked against the host registry (`Host{Sigs}`); unlisted callees stay allow-gated, evaluated left to right |
+| `=` | `name = value` | Declares and assigns in one step (no `:=`); top-level creates a global; reassignment needs no rule; use-before-assign is `undefined-name` |
+| Comprehension | `[f(x) for x in xs if p(x)]`, `{k: v for ...}`, double `for` | List and dict; nested; each `for` may carry one `if`; bindings never leak |
+| `for` | `for x in xs { }` | `xs` is an int (`0..n-1`), a list (elements), or a dict (keys, sorted); block-only (F6 intacto) |
+| `range()` | `range(stop)` / `range(start, stop)` / `range(start, stop, step)` | Starlark-style; arity 1..3 pinned; zero step is a typed error |
+| `def` | `def f(a, b=2) { }` (colon after `)` tolerated) | Positional, defaulted, and keyword params (names must be unique, `rule: def`); kwargs by name any order; recursion; body value (last expr) is the return; `*args`/`**kwargs` not supported |
+| Call | `name(args)` / `name(a=1)` | Arity/types checked against the host registry (`Host{Sigs}`); kwargs match `def` params by name (builtins stay positional-only); unlisted callees stay allow-gated, evaluated left to right |
 | `print(x)` | 1 arg (checker-pinned builtin), yields nil | Appends the rendered arg to the output sink |
 | `len(x)` | 1 arg (checker-pinned builtin) | Length of list/string, key count of dict |
 | Index | `a[i]`, `a["k"]` | Lists/strings by int (bytes; negatives rejected); dicts by string key |
-| `==`, `!=` | Deep equality | By value, including lists and dicts |
-| Arithmetic | `+ - * / %`, comparisons, `&& \|\|` `!` | `&&`/`\|\|` short-circuit; `/` by zero is a typed error |
+| `==`, `!=` | Deep equality | By value, including lists and dicts; functions by identity (`f == f` holds, distinct definitions differ) |
+| Arithmetic | `+ - * / %`, comparisons, `&& \|\|` `!` | `&&`/`\|\|` short-circuit; `/` by zero is a typed error; `str * int` repeats (flood shape; non-positive yields `""`) |
 
 ## Surface: what does not exist
 
-`def`, `load`, `import`, assignment (`=`), `while`, goroutines, free
-imports, floats, comprehensions, methods, `range`. The words
-`func import package go defer chan load def lambda spawn race cancel
+`load`, `import`, `while`, goroutines, free
+imports, floats, methods (`.` stays a parse error), `*args`/`**kwargs`,
+`return` (last expr returns). The words
+`func import package go defer chan load lambda spawn race cancel
 await yield class global nonlocal async` are reserved and rejected
 with a positioned, word-specific error anywhere they appear.
 
@@ -68,15 +72,15 @@ source (one shared table; see `internal/lexer/lines.go`).
 | --- | --- | --- |
 | `undefined-name` | Unknown identifier | Check |
 | `unbound-callable` | Callee not in the allow hook | Check + eval |
-| `arity-mismatch` | Arg count outside the registered `Sig` range (or ≠1 for `len`/`print`) | Check |
-| `out-of-scope` | `for`-var used outside its body, or shadowed outer binding | Check |
+| `arity-mismatch` | Arg count outside the registered `Sig` range (or ≠1 for `len`/`print`, outside 1..3 for `range`, or outside a `def` signature — `def` shape refused in Check and eval) | Check + eval |
+| `out-of-scope` | `for`-var used outside its body, or shadowed outer binding (`def` params and comprehension bindings shadow the same way) | Check |
 | `steps-exceeded` | Step quota spent (`limit` steps) | Budget |
 | `mem-exceeded` | Byte quota spent (`limit` bytes, `need` bytes) | Budget |
 | `out-exceeded` | Output quota spent (`limit` bytes, `need` bytes) | Budget |
 | `cancelled` | Context done (beats every quota) | Budget |
-| `not-iterable` | `for` over a non-int | Eval |
-| `condition-not-bool` | `if` over a non-bool | Eval |
-| `type-error` | Wrong-type operation (bad index, key, operand; statically known host-arg of the wrong `Sig` type) | Check + eval |
+| `not-iterable` | `for` over a non-int/list/dict (strings, bools, nil, calls) | Eval |
+| `condition-not-bool` | `if` over a non-bool; non-bool comprehension filter | Eval |
+| `type-error` | Wrong-type operation (bad index, key, operand; statically known host-arg of the wrong `Sig` type; unknown/duplicate kwargs; keyword args on builtins or host calls; calling a variable; non-string dict-comp key; `range` step of zero) | Check + eval |
 | `division-by-zero` | `/` or `%` by zero | Eval |
 | `int-out-of-range` | Literal outside int64 | Eval |
 
@@ -96,10 +100,12 @@ Memory units, in bytes (charged exactly, never sampled):
 | Int value | 8 | One int64 |
 | Bool value | 1 | One byte; Nil costs 0 |
 | Block level | 32 | One interpreter frame; depth needs no magic cap because the quota bounds it |
-| For binding | 16 + name length | One map entry per iteration |
-| List element | 8 | One value slot |
-| Dict entry | 16 + key length | One map entry, string keys only |
-| String | Decoded length | Bytes out, never the source text |
+| For binding | 16 + name length | One map entry per iteration (loop vars, comprehension clauses, call params alike) |
+| Assignment / `def` binding | 16 + name length | One map entry per write (globals, locals, function names) |
+| List element | 8 | One value slot (literals, comprehensions, and `range()` alike) |
+| Dict entry | 16 + key length | One map entry, string keys only (literals and comprehensions alike) |
+| Range element | 16 | One slot plus one int per produced element |
+| String | Decoded length | Bytes out, never the source text (repetition charges the full new length) |
 
 Fail-closed: the first breach aborts with the rule, the limit, and
 the bytes needed. A zero quota denies the first charge.
@@ -136,7 +142,14 @@ only fully-known argument types are checked (literals, `for`-bound idents
 as `int`, calls as `nil` except `len` as `int` — the rest skips, never a
 false positive). A callee with no entry stays a runtime gate (allow
 decides). No dispatch: an allowed call yields `nil` (S5-exec parked).
-`len`/`print` pin arity 1 as language builtins, outside the registry.
+`len`/`print`/`range` pin their arity as language builtins, outside
+the registry (builtins take positionals only). `def` signatures check
+before `Sigs`: a program function shadows any registry entry of the
+same name, and its calls match positionals plus keywords by name.
+Keyword arguments on builtins or host calls refuse with `type-error` —
+no silent drop. Calling a bound non-function (a variable or loop
+binding) refuses with `type-error` in prevuelo; unknown names stay
+allow-gated (S5 dispatch owns them, never this rule).
 `Check` validates the registry itself first, in sorted-key order: a `Sig`
 that places a required param after an optional one is a host bug and
 fails closed with `arity-mismatch` naming the `Sig` and both params —
@@ -150,9 +163,15 @@ before any program check runs.
 | `tools.*` allowed | Runs, yields nil | Registry entry optional (arity/types checked when present); no provider dispatch yet (S5) |
 | `tools.*` denied | Typed reject `unbound-callable` | Check + eval double-gate |
 | `len(x)`, indexing, dict/list literals | Runs | Since 0.1.0 surface |
-| Comprehensions, `def`, `range`, `import`, `=` | Typed reject | Reserved or unsupported-node |
-| Floats, methods | Typed reject | Not in the minimal surface |
-| Full Astrin weave scripts | Do not run end to end | Needs S5 providers + comprehension-class syntax |
+| `=` top-level + globals | Runs | Creates and reassigns; sequential prevuelo |
+| Comprehensions (list+dict, nested, `if`) | Runs | Bindings never leak; non-bool filters refuse |
+| `for` over list/dict + `range()` | Runs | Dicts iterate sorted keys; `range()` is Starlark-style 1–3 args |
+| `def` + calls (defaults, kwargs, recursion) | Runs | Last expr returns; `execute(tool, input)` checks against the registry |
+| Single-quotes | Runs | Identical to `"..."`, same escapes |
+| String `*` int | Runs | Flood shape; quota-bounded |
+| Dotted calls (`tools.*`), `import`, `load` | Typed reject | Methods stay rejected; dispatch with effects is S5, calls still yield nil when allowed |
+| Floats | Typed reject | Not in the minimal surface |
+| Full Astrin weave scripts | Mostly run | Everything except S5 provider dispatch: `tools.*` chains parse and check, but calls yield nil until providers land |
 
 ## Legend
 

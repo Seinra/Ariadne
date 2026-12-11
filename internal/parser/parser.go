@@ -100,11 +100,64 @@ type ForStmt struct {
 func (s *ForStmt) stmtNode()            {}
 func (s *ForStmt) NodeSpan() lexer.Span { return s.Span }
 
+// AssignStmt is `name = value` (T17, S2): declaration and assignment
+// in one step — `=` creates the binding and reassigns it, so there is
+// no `redefined-name` refusal. Target is always a plain Ident;
+// `a[0] = v` stays a positioned parse error (values are immutable).
+type AssignStmt struct {
+	Target *Ident
+	Value  Expr
+	Span   lexer.Span
+}
+
+func (s *AssignStmt) stmtNode()            {}
+func (s *AssignStmt) NodeSpan() lexer.Span { return s.Span }
+
+// Param is one `def` parameter (T17, S2): a plain Ident with an
+// optional default expression. Defaults evaluate once, at definition
+// time, in the defining scope; a required parameter after a defaulted
+// one is a positioned parse error (rule: def). No `*args`/`**kwargs`
+// — the surface stays positional-plus-keyword.
+type Param struct {
+	Name    *Ident
+	Default Expr
+	Span    lexer.Span
+}
+
+// DefStmt is `def name(params) [:] { body }` (T17, S2): the Starlark
+// shape with Go braces — the optional colon tolerates Starlark
+// readers, the Block stays the single body form (F6 intacto). The
+// body value (last statement, nil when empty) is the return; there
+// is no `return` keyword. The name binds in the current scope before
+// the body checks, so recursion resolves.
+type DefStmt struct {
+	Name   *Ident
+	Params []*Param
+	Body   *Block
+	Span   lexer.Span
+}
+
+func (s *DefStmt) stmtNode()            {}
+func (s *DefStmt) NodeSpan() lexer.Span { return s.Span }
+
+// KwArg is one `name = value` call argument (T17, S2): keyword
+// arguments match `def` parameters by name, in any order, after all
+// positionals. A positional after a keyword is a positioned parse
+// error; duplicates and unknown names refuse in prevuelo.
+type KwArg struct {
+	Name  *Ident
+	Value Expr
+	Span  lexer.Span
+}
+
 // CallExpr is `name(args)`; the callee must be an identifier in T3.
 type CallExpr struct {
 	Func *Ident
 	Args []Expr
-	Span lexer.Span
+	// Kwargs holds `name = value` arguments in source order (T17):
+	// empty for the historical positional-only shape.
+	Kwargs []*KwArg
+	Span   lexer.Span
 }
 
 func (c *CallExpr) stmtNode()            {}
@@ -189,6 +242,45 @@ type DictLit struct {
 func (d *DictLit) stmtNode()            {}
 func (d *DictLit) exprNode()            {}
 func (d *DictLit) NodeSpan() lexer.Span { return d.Span }
+
+// CompClause is one `for x in iter` step of a comprehension (T17,
+// S2), with an optional `if cond` filter. Clauses run left to right:
+// each `for` may see every earlier binding, each `if` sees its own
+// and every earlier `for`. Bindings never leak past the comprehension.
+type CompClause struct {
+	Var  *Ident
+	Iter Expr
+	If   Expr
+	Span lexer.Span
+}
+
+// ListComp is `[elem for ... if ...]` (T17, S2): Elem evaluates once
+// per passing binding tuple, left to right; `[]` stays the empty
+// list, `[x,]` stays the trailing-comma literal — only `for` after
+// the first element switches to comprehension shape.
+type ListComp struct {
+	Elem    Expr
+	Clauses []*CompClause
+	Span    lexer.Span
+}
+
+func (l *ListComp) stmtNode()            {}
+func (l *ListComp) exprNode()            {}
+func (l *ListComp) NodeSpan() lexer.Span { return l.Span }
+
+// DictComp is `{key: value for ... if ...}` (T17, S2): keys may be
+// any expression but must evaluate to strings (dicts are str-keyed);
+// duplicate keys keep the last value in source order.
+type DictComp struct {
+	Key     Expr
+	Value   Expr
+	Clauses []*CompClause
+	Span    lexer.Span
+}
+
+func (d *DictComp) stmtNode()            {}
+func (d *DictComp) exprNode()            {}
+func (d *DictComp) NodeSpan() lexer.Span { return d.Span }
 
 // IndexExpr is `base[index]` (T11, S2): strings/lists index by int
 // (byte offset for strings, negative rejected — no Python
@@ -356,6 +448,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 		return p.parseIf()
 	case lexer.For:
 		return p.parseFor()
+	case lexer.Def:
+		return p.parseDef()
 	case lexer.LBrace:
 		// `{` starts a Block — unless it opens a dict literal
 		// (T11): LBrace String Colon (or any key-token Colon, so
@@ -368,8 +462,127 @@ func (p *parser) parseStatement() (Stmt, error) {
 		}
 		return p.parseBlock()
 	default:
+		// T17: `name = value` declares and assigns. The lookahead
+		// needs no disambiguation beyond Ident+Assign: `==` lexes
+		// as Eq, and `a[0] = v` still parses `a[0]` as the
+		// expression, failing positioned on the stray `=`.
+		if p.peek().Kind == lexer.Ident && p.lookahead(1) == lexer.Assign {
+			return p.parseAssign()
+		}
 		return p.parseExpr()
 	}
+}
+
+// lookahead reports the Kind `off` tokens past the cursor (off 0 is
+// the peek). Past-the-end reads EOF so assign/dict probes stay total.
+func (p *parser) lookahead(off int) lexer.Kind {
+	if p.next+off < len(p.tokens) {
+		return p.tokens[p.next+off].Kind
+	}
+	return lexer.EOF
+}
+
+// parseAssign parses `name = value` given the Ident+Assign lookahead
+// (T17): the target is the already-peeked Ident, the value is a full
+// Expr, and the span covers both. No `:=`, no redefined-name rule.
+func (p *parser) parseAssign() (Stmt, error) {
+	target := p.advance()
+	p.advance()
+	value, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	return &AssignStmt{
+		Target: &Ident{Name: target.Lit, Span: target.Span},
+		Value:  value,
+		Span:   lexer.Span{Start: target.Span.Start, End: value.NodeSpan().End},
+	}, nil
+}
+
+// parseDef parses `def name(params) [:] { body }` (T17): the name
+// is a plain Ident, each parameter is `name` or `name = default`,
+// and the body is a Block. A required parameter after a defaulted
+// one fails positioned (rule: def); so does a reserved word anywhere
+// in the header. The colon between `)` and `{` is optional —
+// Starlark familiarity without a second body form.
+func (p *parser) parseDef() (*DefStmt, error) {
+	head := p.advance()
+	nameTok := p.peek()
+	if nameTok.Kind == lexer.Reserved {
+		return nil, p.failAt(nameTok, fmt.Sprintf("reserved word %q not allowed as function name (rule: def)", nameTok.Lit))
+	}
+	if nameTok.Kind != lexer.Ident {
+		return nil, p.failAt(nameTok, fmt.Sprintf(`expected function name after "def", got %s (rule: def)`, describe(nameTok)))
+	}
+	name := p.advance()
+	if p.peek().Kind != lexer.LParen {
+		return nil, p.failAt(p.peek(), fmt.Sprintf(`expected "(" after function name, got %s (rule: def)`, describe(p.peek())))
+	}
+	p.advance()
+	var params []*Param
+	seenDefault := false
+	seen := make(map[string]bool)
+	for {
+		if p.peek().Kind == lexer.RParen {
+			p.advance()
+			break
+		}
+		paramTok := p.peek()
+		if paramTok.Kind == lexer.Reserved {
+			return nil, p.failAt(paramTok, fmt.Sprintf("reserved word %q not allowed as parameter name (rule: def)", paramTok.Lit))
+		}
+		if paramTok.Kind != lexer.Ident {
+			return nil, p.failAt(paramTok, fmt.Sprintf(`expected parameter name, got %s (rule: def)`, describe(paramTok)))
+		}
+		paramName := p.advance()
+		if seen[paramName.Lit] {
+			return nil, p.failAt(paramTok, fmt.Sprintf("duplicate parameter %q (rule: def)", paramName.Lit))
+		}
+		seen[paramName.Lit] = true
+		param := &Param{Name: &Ident{Name: paramName.Lit, Span: paramName.Span}, Span: paramName.Span}
+		if p.peek().Kind == lexer.Assign {
+			p.advance()
+			def, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			param.Default = def
+			param.Span.End = def.NodeSpan().End
+			seenDefault = true
+		} else if seenDefault {
+			return nil, p.failAt(paramTok, fmt.Sprintf("required parameter %q follows a defaulted one (rule: def)", paramName.Lit))
+		}
+		params = append(params, param)
+		switch next := p.peek(); next.Kind {
+		case lexer.Comma:
+			p.advance()
+			if p.peek().Kind == lexer.RParen {
+				p.advance()
+				goto done
+			}
+		case lexer.RParen:
+			// Consumed at the top of the next iteration.
+		default:
+			return nil, p.failAt(next, fmt.Sprintf("expected %q or %q, got %s (rule: def)", ",", ")", describe(next)))
+		}
+	}
+done:
+	if p.peek().Kind == lexer.Colon {
+		p.advance()
+	}
+	if p.peek().Kind != lexer.LBrace {
+		return nil, p.failAt(p.peek(), fmt.Sprintf(`expected "{" after def header, got %s (rule: def)`, describe(p.peek())))
+	}
+	body, err := p.parseBlock()
+	if err != nil {
+		return nil, err
+	}
+	return &DefStmt{
+		Name:   &Ident{Name: name.Lit, Span: name.Span},
+		Params: params,
+		Body:   body,
+		Span:   lexer.Span{Start: head.Span.Start, End: body.Span.End},
+	}, nil
 }
 
 func (p *parser) parseBlock() (*Block, error) {
@@ -584,21 +797,41 @@ func (p *parser) parsePostfix() (Expr, error) {
 
 // parseCallArgs parses `(args)` after the callee name. A trailing comma
 // is intentional (Go-like): `f(x,)` parses exactly like `f(x)` — one
-// span formula, one return.
+// span formula, one return. T17: `name = value` arguments are keyword
+// arguments (source order in Kwargs); positionals after a keyword fail
+// positioned, since matching runs left to right.
 func (p *parser) parseCallArgs(fn *Ident) (Expr, error) {
 	p.advance()
 	var args []Expr
+	var kwargs []*KwArg
 	var end lexer.Token
 	for {
 		if p.peek().Kind == lexer.RParen {
 			end = p.advance()
 			break
 		}
-		arg, err := p.parseExpr()
-		if err != nil {
-			return nil, err
+		if p.peek().Kind == lexer.Ident && p.lookahead(1) == lexer.Assign {
+			name := p.advance()
+			p.advance()
+			value, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			kwargs = append(kwargs, &KwArg{
+				Name:  &Ident{Name: name.Lit, Span: name.Span},
+				Value: value,
+				Span:  lexer.Span{Start: name.Span.Start, End: value.NodeSpan().End},
+			})
+		} else {
+			if len(kwargs) > 0 {
+				return nil, p.failAt(p.peek(), fmt.Sprintf(`positional argument follows keyword argument (rule: call)`))
+			}
+			arg, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, arg)
 		}
-		args = append(args, arg)
 		switch next := p.peek(); next.Kind {
 		case lexer.Comma:
 			p.advance()
@@ -608,25 +841,38 @@ func (p *parser) parseCallArgs(fn *Ident) (Expr, error) {
 			return nil, p.failAt(next, fmt.Sprintf("expected %q or %q, got %s", ",", ")", describe(next)))
 		}
 	}
-	return &CallExpr{Func: fn, Args: args, Span: lexer.Span{Start: fn.Span.Start, End: end.Span.End}}, nil
+	return &CallExpr{Func: fn, Args: args, Kwargs: kwargs, Span: lexer.Span{Start: fn.Span.Start, End: end.Span.End}}, nil
 }
 
 // parseListLit parses `[elems]` given the already-consumed `[` open
 // (T11). Elements are full Expr in source order; `[]` is empty; a
 // trailing comma is intentional (Go-like): `[x,]` parses exactly
-// like `[x]`.
+// like `[x]`. T17: `for` after the first element switches to
+// comprehension shape — `[elem for x in xs if cond]` with one or
+// more for-clauses, each optionally filtered.
 func (p *parser) parseListLit(open lexer.Token) (Expr, error) {
 	if p.peek().Kind == lexer.RBracket {
 		end := p.advance()
 		return &ListLit{Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
 	}
-	var elems []Expr
-	for {
-		elem, err := p.parseExpr()
+	first, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().Kind == lexer.For {
+		clauses, end, err := p.parseCompClauses()
 		if err != nil {
 			return nil, err
 		}
-		elems = append(elems, elem)
+		if p.peek().Kind != lexer.RBracket {
+			return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q after comprehension, got %s", "]", describe(p.peek())))
+		}
+		close := p.advance()
+		_ = end
+		return &ListComp{Elem: first, Clauses: clauses, Span: lexer.Span{Start: open.Span.Start, End: close.Span.End}}, nil
+	}
+	elems := []Expr{first}
+	for {
 		switch next := p.peek(); next.Kind {
 		case lexer.Comma:
 			p.advance()
@@ -634,6 +880,11 @@ func (p *parser) parseListLit(open lexer.Token) (Expr, error) {
 				end := p.advance()
 				return &ListLit{Elems: elems, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
 			}
+			elem, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			elems = append(elems, elem)
 		case lexer.RBracket:
 			end := p.advance()
 			return &ListLit{Elems: elems, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
@@ -643,36 +894,115 @@ func (p *parser) parseListLit(open lexer.Token) (Expr, error) {
 	}
 }
 
+// parseCompClauses parses one or more `for x in iter [if cond]`
+// steps (T17): each `for` binds a plain Ident, `in` stays the
+// contextual Ident match, the iterable is any Expr, and the optional
+// `if` filter is any Expr. The caller guarantees the peek is `for`.
+// It returns the clauses plus the end offset of the last clause.
+func (p *parser) parseCompClauses() ([]*CompClause, lexer.Span, error) {
+	var clauses []*CompClause
+	var end lexer.Span
+	for p.peek().Kind == lexer.For {
+		head := p.advance()
+		bindTok := p.peek()
+		if bindTok.Kind == lexer.Reserved {
+			return nil, end, p.failAt(bindTok, fmt.Sprintf("reserved word %q not allowed as comprehension binding (rule: comprehension)", bindTok.Lit))
+		}
+		if bindTok.Kind != lexer.Ident {
+			return nil, end, p.failAt(bindTok, fmt.Sprintf(`expected identifier binding after "for", got %s (rule: comprehension)`, describe(bindTok)))
+		}
+		binding := p.advance()
+		inTok := p.peek()
+		if inTok.Kind == lexer.Reserved {
+			return nil, end, p.failAt(inTok, fmt.Sprintf("reserved word %q not allowed here, expected \"in\" after comprehension binding (rule: comprehension)", inTok.Lit))
+		}
+		if inTok.Kind != lexer.Ident || inTok.Lit != "in" {
+			return nil, end, p.failAt(inTok, fmt.Sprintf(`expected "in" after comprehension binding, got %s (rule: comprehension)`, describe(inTok)))
+		}
+		p.advance()
+		iter, err := p.parseExpr()
+		if err != nil {
+			return nil, end, err
+		}
+		clause := &CompClause{
+			Var:  &Ident{Name: binding.Lit, Span: binding.Span},
+			Iter: iter,
+			Span: lexer.Span{Start: head.Span.Start, End: iter.NodeSpan().End},
+		}
+		if p.peek().Kind == lexer.If {
+			p.advance()
+			cond, err := p.parseExpr()
+			if err != nil {
+				return nil, end, err
+			}
+			clause.If = cond
+			clause.Span.End = cond.NodeSpan().End
+		}
+		end = clause.Span
+		clauses = append(clauses, clause)
+	}
+	return clauses, end, nil
+}
+
 // parseDictLit parses `{"k": v}` given the already-consumed `{`
-// open (T11). Keys must be string literals (rule: dict); values are
-// full Expr in source order. `{}` is the empty dict; a trailing
-// comma is intentional: `{"a": 1,}` parses like `{"a": 1}`.
+// open (T11). Literal keys must be string literals (rule: dict);
+// values are full Expr in source order. `{}` is the empty dict; a
+// trailing comma is intentional: `{"a": 1,}` parses like `{"a": 1}`.
+// T17: a non-literal key opens the comprehension shape instead —
+// `{key: value for x in xs if cond}` — and `for` after a literal
+// pair does the same. Non-literal keys without `for` keep the
+// positioned dict-rule error, so `{1: 2}` still fails where it did.
 func (p *parser) parseDictLit(open lexer.Token) (Expr, error) {
 	if p.peek().Kind == lexer.RBrace {
 		end := p.advance()
 		return &DictLit{Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
 	}
+	keyTok := p.peek()
+	if keyTok.Kind == lexer.Reserved {
+		return nil, p.failAt(keyTok, fmt.Sprintf("reserved word %q not allowed here, dict keys must be string literals (rule: dict)", keyTok.Lit))
+	}
+	var compKey Expr
 	var keys []*StringLit
-	var values []Expr
-	for {
-		keyTok := p.peek()
-		if keyTok.Kind == lexer.Reserved {
-			return nil, p.failAt(keyTok, fmt.Sprintf("reserved word %q not allowed here, dict keys must be string literals (rule: dict)", keyTok.Lit))
-		}
-		if keyTok.Kind != lexer.String {
-			return nil, p.failAt(keyTok, fmt.Sprintf("dict keys must be string literals, got %s (rule: dict)", describe(keyTok)))
-		}
+	if keyTok.Kind == lexer.String {
 		key := p.advance()
-		keys = append(keys, &StringLit{Value: key.Lit, Span: key.Span})
-		if p.peek().Kind != lexer.Colon {
-			return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q after dict key, got %s (rule: dict)", ":", describe(p.peek())))
-		}
-		p.advance()
-		val, err := p.parseExpr()
+		keys = []*StringLit{{Value: key.Lit, Span: key.Span}}
+	} else {
+		key, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
-		values = append(values, val)
+		compKey = key
+	}
+	if p.peek().Kind != lexer.Colon {
+		if compKey != nil {
+			return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q after dict key, got %s (rule: dict)", ":", describe(p.peek())))
+		}
+		return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q after dict key, got %s (rule: dict)", ":", describe(p.peek())))
+	}
+	p.advance()
+	firstVal, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().Kind == lexer.For {
+		if compKey == nil {
+			compKey = keys[0]
+		}
+		clauses, _, err := p.parseCompClauses()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().Kind != lexer.RBrace {
+			return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q after comprehension, got %s", "}", describe(p.peek())))
+		}
+		end := p.advance()
+		return &DictComp{Key: compKey, Value: firstVal, Clauses: clauses, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
+	}
+	if compKey != nil {
+		return nil, p.failAt(keyTok, fmt.Sprintf("dict keys must be string literals, got %s (rule: dict)", describe(keyTok)))
+	}
+	values := []Expr{firstVal}
+	for {
 		switch next := p.peek(); next.Kind {
 		case lexer.Comma:
 			p.advance()
@@ -680,6 +1010,24 @@ func (p *parser) parseDictLit(open lexer.Token) (Expr, error) {
 				end := p.advance()
 				return &DictLit{Keys: keys, Values: values, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil
 			}
+			keyTok := p.peek()
+			if keyTok.Kind == lexer.Reserved {
+				return nil, p.failAt(keyTok, fmt.Sprintf("reserved word %q not allowed here, dict keys must be string literals (rule: dict)", keyTok.Lit))
+			}
+			if keyTok.Kind != lexer.String {
+				return nil, p.failAt(keyTok, fmt.Sprintf("dict keys must be string literals, got %s (rule: dict)", describe(keyTok)))
+			}
+			key := p.advance()
+			keys = append(keys, &StringLit{Value: key.Lit, Span: key.Span})
+			if p.peek().Kind != lexer.Colon {
+				return nil, p.failAt(p.peek(), fmt.Sprintf("expected %q after dict key, got %s (rule: dict)", ":", describe(p.peek())))
+			}
+			p.advance()
+			val, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, val)
 		case lexer.RBrace:
 			end := p.advance()
 			return &DictLit{Keys: keys, Values: values, Span: lexer.Span{Start: open.Span.Start, End: end.Span.End}}, nil

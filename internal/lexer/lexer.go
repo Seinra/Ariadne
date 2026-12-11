@@ -68,6 +68,8 @@ const (
 	Pipe
 	Or
 	Define
+	// Def is the T17 function-definition keyword. `in` stays Ident.
+	Def
 	// Reserved is the single Kind for the T4 hostile surface
 	// (func import package go defer chan load def lambda spawn race
 	// cancel await yield class global nonlocal async). `in` stays Ident.
@@ -153,6 +155,8 @@ func (k Kind) String() string {
 		return "||"
 	case Define:
 		return ":="
+	case Def:
+		return "def"
 	case Reserved:
 		return "reserved"
 	default:
@@ -209,8 +213,10 @@ var keywords = map[string]Kind{
 	"true":  True,
 	"false": False,
 	"nil":   Nil,
+	"def":   Def,
 	// T4 hostile surface: one Reserved Kind for every word. `in`
 	// stays an ordinary Ident (contextual match only in for headers).
+	// T17: `def` left the surface for the Def keyword.
 	"func":     Reserved,
 	"import":   Reserved,
 	"package":  Reserved,
@@ -218,7 +224,6 @@ var keywords = map[string]Kind{
 	"defer":    Reserved,
 	"chan":     Reserved,
 	"load":     Reserved,
-	"def":      Reserved,
 	"lambda":   Reserved,
 	"spawn":    Reserved,
 	"race":     Reserved,
@@ -387,6 +392,47 @@ func (l *Lexer) skipBlockComment() error {
 	return nil
 }
 
+// scanString scans a quoted literal opened at start (which points at the
+// opening quote): quote selects the style ('"' or '\”). Both styles
+// share the pinned escape set (\\ \n \t \r plus either quote); the
+// literal keeps its original quotes in Lit, so evaluation stays
+// quote-agnostic. A raw newline inside, or input ending first, is an
+// unterminated literal — never a silent span.
+func (l *Lexer) scanString(quote byte, start int, startPos Pos) (Token, error) {
+	l.off++
+	l.col++
+	for l.off < len(l.src) {
+		d := l.src[l.off]
+		if d == quote {
+			l.off++
+			l.col++
+			return Token{Kind: String, Lit: l.src[start:l.off], Span: Span{Start: start, End: l.off}}, nil
+		}
+		if d == '\\' {
+			if l.off+1 >= len(l.src) {
+				break
+			}
+			e := l.src[l.off+1]
+			switch e {
+			case 'n', 't', 'r', '"', '\'', '\\':
+				l.off += 2
+				l.col += 2
+				continue
+			default:
+				l.off += 2
+				l.col += 2
+				return Token{}, l.failf(start, startPos, "invalid escape '\\%c' in string literal", e)
+			}
+		}
+		if d == '\n' || d == '\r' {
+			return Token{}, l.failf(start, startPos, "unterminated string literal")
+		}
+		l.off++
+		l.col++
+	}
+	return Token{}, l.failf(start, startPos, "unterminated string literal")
+}
+
 // Next returns the next token or the first lexer error.
 func (l *Lexer) Next() (Token, error) {
 	if err := l.skipSpaceAndComments(); err != nil {
@@ -434,39 +480,8 @@ func (l *Lexer) Next() (Token, error) {
 		return Token{Kind: Int, Lit: l.src[start:l.off], Span: Span{Start: start, End: l.off}}, nil
 	}
 
-	if c == '"' {
-		l.off++
-		l.col++
-		for l.off < len(l.src) {
-			d := l.src[l.off]
-			if d == '"' {
-				l.off++
-				l.col++
-				return Token{Kind: String, Lit: l.src[start:l.off], Span: Span{Start: start, End: l.off}}, nil
-			}
-			if d == '\\' {
-				if l.off+1 >= len(l.src) {
-					break
-				}
-				e := l.src[l.off+1]
-				switch e {
-				case 'n', 't', 'r', '"', '\\':
-					l.off += 2
-					l.col += 2
-					continue
-				default:
-					l.off += 2
-					l.col += 2
-					return Token{}, l.failf(start, startPos, "invalid escape '\\%c' in string literal", e)
-				}
-			}
-			if d == '\n' || d == '\r' {
-				return Token{}, l.failf(start, startPos, "unterminated string literal")
-			}
-			l.off++
-			l.col++
-		}
-		return Token{}, l.failf(start, startPos, "unterminated string literal")
+	if c == '"' || c == '\'' {
+		return l.scanString(c, start, startPos)
 	}
 
 	// Two-character operators first (longest match).

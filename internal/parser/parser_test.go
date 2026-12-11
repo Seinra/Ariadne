@@ -634,7 +634,8 @@ func TestParseTopLevelForRejected(t *testing.T) {
 func TestParseReservedRejected(t *testing.T) {
 	// T4: any Reserved token in statement/expression position is a
 	// positioned error naming the word and the rule.
-	words := []string{"func", "import", "package", "go", "defer", "chan", "load", "def", "lambda", "spawn", "race", "cancel", "await", "yield", "class", "global", "nonlocal", "async"}
+	// T17: `def` left the surface for the Def keyword.
+	words := []string{"func", "import", "package", "go", "defer", "chan", "load", "lambda", "spawn", "race", "cancel", "await", "yield", "class", "global", "nonlocal", "async"}
 	for _, w := range words {
 		t.Run("stmt "+w, func(t *testing.T) {
 			got := mustParseError(t, w)
