@@ -830,9 +830,7 @@ func (s *scope) matchHostCall(call *parser.CallExpr, sig Sig) ([]parser.Expr, er
 			call.Span)
 	}
 	matched := make([]parser.Expr, len(sig.Params))
-	for idx, arg := range call.Args {
-		matched[idx] = arg
-	}
+	copy(matched, call.Args)
 	for _, kw := range call.Kwargs {
 		idx := -1
 		for paramIdx, param := range sig.Params {
@@ -997,9 +995,7 @@ func (s *scope) matchDefCall(call *parser.CallExpr, sig FuncSig) ([]parser.Expr,
 			call.Span)
 	}
 	matched := make([]parser.Expr, len(sig.Params))
-	for idx, arg := range call.Args {
-		matched[idx] = arg
-	}
+	copy(matched, call.Args)
 	for _, kw := range call.Kwargs {
 		idx := -1
 		for paramIdx, param := range sig.Params {

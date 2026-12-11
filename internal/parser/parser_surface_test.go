@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Seinra/ariadne/internal/lexer"
 	"github.com/Seinra/ariadne/internal/parser"
 )
 
@@ -79,7 +78,6 @@ func TestSurfaceDefKwargShape(t *testing.T) {
 	if call.Kwargs[0].Name.Name != "a" || call.Kwargs[1].Name.Name != "b" {
 		t.Fatalf("kwarg names = %q %q, want a b", call.Kwargs[0].Name.Name, call.Kwargs[1].Name.Name)
 	}
-	var _ lexer.Span = call.Kwargs[0].Span
 }
 
 // JD-B-004 RED: duplicate parameter names refuse positioned with the

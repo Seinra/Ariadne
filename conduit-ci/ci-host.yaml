@@ -2,6 +2,9 @@
 # Windows host toolchain (no checkout; steps cd live tree).
 # Probe: go version, not setup-go (runner ships it).
 # Pins: toolchain in go.mod (go directive); CGO inline.
+# Lint: golangci-lint run (host binary, go1.27.3 build) — submit gate
+# verifies Go×lint compat; container leg skips it (skinny image ships
+# no lint binary, never install toolchains mid-leg).
 # No-go: never -race (needs cgo, breaks zero-CGO);
 # never mutating commands (live tree, no checkout).
 # Fire: conduit_run kind=generic + this file.
@@ -9,4 +12,6 @@ commands:
   - {command: "cd D:/Proyectos/Ariadne && go version"}
   - {command: "cd D:/Proyectos/Ariadne && CGO_ENABLED=0 go build ./..."}
   - {command: "cd D:/Proyectos/Ariadne && CGO_ENABLED=0 go vet ./..."}
+  - {command: "cd D:/Proyectos/Ariadne && gofmt -l ."}
+  - {command: "cd D:/Proyectos/Ariadne && golangci-lint run ./..."}
   - {command: "cd D:/Proyectos/Ariadne && CGO_ENABLED=0 go test ./... -count=1"}
