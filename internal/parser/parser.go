@@ -824,7 +824,7 @@ func (p *parser) parseCallArgs(fn *Ident) (Expr, error) {
 			})
 		} else {
 			if len(kwargs) > 0 {
-				return nil, p.failAt(p.peek(), fmt.Sprintf(`positional argument follows keyword argument (rule: call)`))
+				return nil, p.failAt(p.peek(), `positional argument follows keyword argument (rule: call)`)
 			}
 			arg, err := p.parseExpr()
 			if err != nil {
