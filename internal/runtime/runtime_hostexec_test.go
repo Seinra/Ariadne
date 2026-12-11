@@ -9,6 +9,7 @@ import (
 	"github.com/Seinra/ariadne/internal/budget"
 	"github.com/Seinra/ariadne/internal/checker"
 	"github.com/Seinra/ariadne/internal/runtime"
+	"github.com/Seinra/ariadne/internal/trace"
 )
 
 // T18 RED: S5-exec — dispatch real. El host registra implementaciones
@@ -43,6 +44,27 @@ func TestDispatchCallsImpl(t *testing.T) {
 	}
 	if res.Value != runtime.Int(42) {
 		t.Fatalf("value = %#v, want 42 (impl return)", res.Value)
+	}
+}
+
+// Quickstart step 5 grounding: the dispatched call pins outcome ok,
+// not just the returned value.
+func TestDispatchOutcomeOk(t *testing.T) {
+	host := checker.Host{
+		Allow: allowAll,
+		Sigs:  map[string]checker.Sig{"f": {Params: []checker.Param{{Name: "a", Type: checker.ValInt, Required: true}}}},
+		Impls: map[string]checker.Provider{"f": intImpl(42)},
+	}
+	prog := mustParse(t, `f(1)`)
+	res, tr, err := runtime.Run(context.Background(), `f(1)`, prog, host, execLimit())
+	if err != nil {
+		t.Fatalf("Run f(1) = %v, want nil", err)
+	}
+	if res.Value != runtime.Int(42) {
+		t.Fatalf("value = %#v, want 42", res.Value)
+	}
+	if tr.Outcome != trace.OutcomeOK {
+		t.Fatalf("trace outcome = %q, want ok", tr.Outcome)
 	}
 }
 

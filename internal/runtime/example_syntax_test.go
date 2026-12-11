@@ -56,13 +56,13 @@ func ExampleRun_composeFilter() {
 
 // ExampleRun_budgetFailClosed spends a 3-step budget on a 4-step
 // program: the run aborts with the typed rule and the trace carries
-// the stopping outcome with the steps consumed so far.
+// the stopping outcome with the steps consumed so far. The 4th charge
+// is the right operand at offset 4: Program(1) + Binary(1) + left
+// Int(1) spend the 3 steps.
 func ExampleRun_budgetFailClosed() {
 	_, _, err := runSrc("1 + 1", checker.Host{Allow: allowAll},
 		budget.Budget{Steps: 3, Mem: ampleMem, Out: ampleOut})
 	fmt.Println(err)
-	// The 4th charge is the right operand at offset 4: Program(1) +
-	// Binary(1) + left Int(1) spend the 3 steps.
 	// Output: budget: steps exhausted (rule: steps-exceeded, limit: 3 steps) at line 1 column 5 (offset 4) (rule: steps-exceeded)
 }
 

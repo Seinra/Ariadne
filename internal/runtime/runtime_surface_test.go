@@ -9,6 +9,7 @@ import (
 	"github.com/Seinra/ariadne/internal/budget"
 	"github.com/Seinra/ariadne/internal/checker"
 	"github.com/Seinra/ariadne/internal/runtime"
+	"github.com/Seinra/ariadne/internal/trace"
 )
 
 // T17 R1 triangulate: single-quoted literals evaluate exactly like
@@ -60,6 +61,24 @@ func TestSurfaceForOverList(t *testing.T) {
 	got := mustSurfaceValue(t, "{ total = 0\nfor x in [1, 2, 3] { total = total + x }\ntotal }")
 	if got != runtime.Int(6) {
 		t.Fatalf("for-over-list eval = %v, want 6", got)
+	}
+}
+
+// Quickstart step 3 grounding: the same for-over-list program the
+// tutorial shows also pins emission and outcome, not just the value.
+func TestSurfaceForLoopOutputAndOutcome(t *testing.T) {
+	src := "{ total = 0\nfor x in [1, 2, 3] { total = total + x }\ntotal }"
+	prog := mustParse(t, src)
+	res, tr, err := runtime.Run(context.Background(), src, prog,
+		checker.Host{Allow: allowAll}, budget.Budget{Steps: ampleSteps, Mem: ampleMem, Out: ampleOut})
+	if err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	if res.Value != runtime.Int(6) || res.Output != "6" || res.Truncated {
+		t.Fatalf("value/output = %#v/%q (truncated=%v), want 6/\"6\"/false", res.Value, res.Output, res.Truncated)
+	}
+	if tr.Outcome != trace.OutcomeOK {
+		t.Fatalf("trace outcome = %q, want ok", tr.Outcome)
 	}
 }
 
