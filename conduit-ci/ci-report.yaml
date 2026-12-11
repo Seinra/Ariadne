@@ -1,0 +1,18 @@
+# Conduit — report leg (host-only courier): posts the CI verdict to
+# the PR of the current branch. `gh` MUST stay the first token
+# (courier rule for ghAuth); repo/branch context comes from flags,
+# never from a `cd` prefix (a leading `cd` breaks courier recognition
+# and fails closed). The branch is read from the live tree (`git -C`);
+# the worktree the job runs in may be detached. No PR for the branch
+# → `gh` fails closed with its own error (fire only with an open PR).
+# ghAuth: terminal auth only (keyring, else GH_TOKEN/GITHUB_TOKEN
+# env); the ledger names the mechanism, never the value.
+# No auto-fire: no other file under conduit-ci/ carries courier steps.
+# Fire: conduit_run kind=generic + this file, AFTER both legs green.
+commands:
+  - command: >
+      gh pr comment
+      $(git -C D:/Proyectos/Ariadne branch --show-current)
+      --body "Conduit CI green: host leg (build/vet/fmt/lint/test) +
+      container leg (hermetic Linux) done."
+    ghAuth: true
