@@ -3,7 +3,9 @@
 // source span. Check verifies name resolution (rules undefined-name,
 // unbound-callable, out-of-scope), static call shape against the host
 // registry (rules arity-mismatch for the argument count, type-error
-// for a statically known argument of the wrong type), and nothing more.
+// for a statically known argument of the wrong type), and host wiring
+// (rule host-failure for an implementation without a signature), and
+// nothing more.
 //
 // The host builds one Host per execution (no globals): Allow gates
 // callees (a nil Allow permits every callee — open by default, the
@@ -24,9 +26,12 @@
 // unreachable by construction today — the switch below is exhaustive
 // and Stmt cannot be implemented outside the parser package — so a
 // new node type without a case errors loudly instead of passing
-// silently. Host-function dispatch is explicitly out of scope: an
-// allowed call with no registry entry checks its args and yields to
-// the runtime gate (S5-exec parked), never to a provider.
+// silently. A registered implementation (Host.Impls) dispatches at
+// runtime through the same gate (S5-exec): an allowed call invokes
+// its provider and yields the returned value; an allowed call to a
+// known tool (with a Sig) but no implementation fails closed with
+// rule host-failure, never a silent nil; unknown names stay
+// allow-gated exactly like T14.
 //
 // Positions are real lines and columns resolved through
 // prog.Source (the shared lexer.LineTable): offsets and spans stay
@@ -37,6 +42,7 @@
 package checker
 
 import (
+	"context"
 	"fmt"
 	"sort"
 
@@ -59,6 +65,13 @@ const (
 	// exactly what it means). The message names the callee, the
 	// parameter, and both types.
 	RuleTypeError = "type-error"
+	// RuleHostFailure is the T18 host-fault refusal (S4): one rule
+	// for host faults in both phases — Check uses it for an
+	// implementation without a signature (host wiring bug), and the
+	// runtime dispatch uses it for an implementation that fails or
+	// is missing. The message names the tool plus the cause, never
+	// the inputs (which may carry secrets).
+	RuleHostFailure = "host-failure"
 )
 
 // lenBuiltin and printBuiltin are the two language builtins (never
@@ -145,13 +158,73 @@ type FuncSig struct {
 }
 
 // Host is the single per-execution host description (no globals):
-// Allow gates callees (nil opens all) and Sigs carries the static
-// signatures keyed by callee name. A callee with no entry is not
+// Allow gates callees (nil opens all), Sigs carries the static
+// signatures keyed by callee name, and Impls carries the runnable
+// implementations keyed by the same names. A callee with no entry is not
 // statically arity-checkable — it stays a runtime gate (allow
-// decides), documented, never dispatched here.
+// decides), yielding nil when allowed, exactly like T14. A callee
+// with a Sig but no Impl fails closed at dispatch with rule
+// host-failure, never a silent nil. An Impl with no Sig is a host
+// wiring bug and fails closed in Check with the same rule, before
+// any program check runs. A zero Host is open-all with no signatures
+// and no implementations, preserving the historical nil-allow semantics.
 type Host struct {
 	Allow func(name string) bool
 	Sigs  map[string]Sig
+	Impls map[string]Provider
+}
+
+// Value is the host-seam data view (T18, S5): every runtime value
+// type implements it through the HostValue marker, so providers
+// receive and return the same concrete values evaluation uses —
+// never pointers, handles, or Go natives. A provider returning a
+// foreign implementation (anything but the runtime data values)
+// refuses at dispatch with rule host-failure: the seam is data-only.
+type Value interface {
+	HostValue()
+}
+
+// Provider is one host-tool implementation (T18, S5): the Go func
+// behind a registry name. It runs synchronously inside the
+// dispatching Run, receiving the run context (cancelable through the
+// Wall bound — honoring it is the wall-clock contract), the
+// positional args left to right, and the keyword args by name. It
+// returns a data-only value (Int, String, Bool, Nil, List, Dict —
+// never Func) or an error, which the dispatch maps to a typed
+// host-failure naming the tool plus the cause, never the inputs.
+type Provider func(ctx context.Context, args []Value, kwargs map[string]Value) (Value, error)
+
+// Weave tool names: the bare-name bindings of Astrin's tools.*
+// namespace (internal/weave/seam.go). Dotted calls never parse in
+// Ariadne, so weave scripts address these four by bare name.
+const (
+	ToolDomains  = "domains"
+	ToolManifest = "manifest"
+	ToolSchema   = "schema"
+	ToolExecute  = "execute"
+)
+
+// WeaveSigs returns the static signatures of the four chain-weave
+// tools, mirroring the Astrin mirror (internal/weave/seam.go):
+// domains() takes no arguments; manifest(capability) and
+// schema(tool) each take one required string; execute(tool, input?)
+// takes one required string plus one optional dict, like the
+// Starlark `input?` it mirrors. A fresh map every call: callers
+// may narrow Allow without aliasing a shared registry.
+func WeaveSigs() map[string]Sig {
+	return map[string]Sig{
+		ToolDomains: {},
+		ToolManifest: {Params: []Param{
+			{Name: "capability", Type: ValStr, Required: true},
+		}},
+		ToolSchema: {Params: []Param{
+			{Name: "tool", Type: ValStr, Required: true},
+		}},
+		ToolExecute: {Params: []Param{
+			{Name: "tool", Type: ValStr, Required: true},
+			{Name: "input", Type: ValDict, Required: false},
+		}},
+	}
 }
 
 // Error is a positioned checker rejection naming its rule (S4 shape).
@@ -180,6 +253,9 @@ func Check(prog *parser.Program, host Host) error {
 		lines, span = lexer.NewLineTable(prog.Source), prog.Span
 	}
 	if err := validateRegistry(host, lines, span); err != nil {
+		return err
+	}
+	if err := validateImpls(host, lines, span); err != nil {
 		return err
 	}
 	if prog == nil {
@@ -231,6 +307,33 @@ func validateRegistry(host Host, lines lexer.LineTable, span lexer.Span) error {
 					Pos:  lines.Resolve(span.Start),
 					Span: span,
 				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateImpls fails closed on a host wiring bug before any program
+// check runs (T18, S5): every Impls entry needs a Sigs entry fixing
+// its static shape — dispatch trusts the checked shape, so an
+// implementation without a signature has no contract to run under.
+// Keys walk in sorted order so two bad entries always report the
+// same one first (mirroring validateRegistry). The refusal uses
+// rule host-failure: the same rule runtime dispatch uses for an
+// implementation that fails — one rule for host faults in both phases.
+func validateImpls(host Host, lines lexer.LineTable, span lexer.Span) error {
+	names := make([]string, 0, len(host.Impls))
+	for name := range host.Impls {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, ok := host.Sigs[name]; !ok {
+			return &Error{
+				Rule: RuleHostFailure,
+				Msg:  fmt.Sprintf("invalid registry: impl %q has no signature (rule: %s)", name, RuleHostFailure),
+				Pos:  lines.Resolve(span.Start),
+				Span: span,
 			}
 		}
 	}
@@ -620,16 +723,7 @@ func (s *scope) checkCall(call *parser.CallExpr) error {
 			fmt.Sprintf("type error: %q is not callable", name),
 			call.Func.Span)
 	} else if sig, ok := s.host.Sigs[name]; ok {
-		if len(call.Kwargs) > 0 {
-			return s.fail(RuleTypeError,
-				fmt.Sprintf("type error for %q: keyword arguments are only supported for def calls", name),
-				call.Kwargs[0].Name.Span)
-		}
-		if len(call.Args) < sig.minArgs() || len(call.Args) > sig.maxArgs() {
-			return s.fail(RuleArityMismatch,
-				fmt.Sprintf("arity mismatch %q: expects %s, got %d", name, sig.expectation(), len(call.Args)),
-				call.Span)
-		}
+		return s.checkHostCall(call, sig)
 	}
 	for _, arg := range call.Args {
 		if err := s.checkExpr(arg); err != nil {
@@ -695,6 +789,110 @@ func (s *scope) checkArgTypes(call *parser.CallExpr, sig Sig) error {
 			fmt.Sprintf("type error for %q: param %q wants %s, got %s",
 				call.Func.Name, sig.Params[idx].Name, want, known[idx]),
 			arg.NodeSpan())
+	}
+	return nil
+}
+
+// checkHostCall checks one host-Sig call (T18, S5): shape first
+// against the Sig (matchHostCall, positionals plus keywords by
+// name — walk-parity with dispatch, which receives both), then every
+// provided argument walks in source order, then the statically known
+// types check.
+func (s *scope) checkHostCall(call *parser.CallExpr, sig Sig) error {
+	matched, err := s.matchHostCall(call, sig)
+	if err != nil {
+		return err
+	}
+	for _, arg := range call.Args {
+		if err := s.checkExpr(arg); err != nil {
+			return err
+		}
+	}
+	for _, kw := range call.Kwargs {
+		if err := s.checkExpr(kw.Value); err != nil {
+			return err
+		}
+	}
+	return s.checkHostArgTypes(call, sig, matched)
+}
+
+// matchHostCall resolves positional and keyword arguments against a
+// host Sig (T18, S5): positionals fill parameters left to right,
+// keywords match by name in any order — the twin of matchDefCall for
+// registry tools, keeping check/eval walk-parity now that dispatch
+// receives kwargs. Shape faults refuse as arity-mismatch, name faults
+// as type-error, exactly like `def`. It returns the argument
+// expression per parameter (nil when defaulted).
+func (s *scope) matchHostCall(call *parser.CallExpr, sig Sig) ([]parser.Expr, error) {
+	if len(call.Args) > len(sig.Params) {
+		return nil, s.fail(RuleArityMismatch,
+			fmt.Sprintf("arity mismatch %q: expects %s, got %d", call.Func.Name, sig.expectation(), len(call.Args)+len(call.Kwargs)),
+			call.Span)
+	}
+	matched := make([]parser.Expr, len(sig.Params))
+	for idx, arg := range call.Args {
+		matched[idx] = arg
+	}
+	for _, kw := range call.Kwargs {
+		idx := -1
+		for paramIdx, param := range sig.Params {
+			if param.Name == kw.Name.Name {
+				idx = paramIdx
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, s.fail(RuleTypeError,
+				fmt.Sprintf("type error for %q: unknown parameter %q", call.Func.Name, kw.Name.Name),
+				kw.Name.Span)
+		}
+		if matched[idx] != nil {
+			return nil, s.fail(RuleTypeError,
+				fmt.Sprintf("type error for %q: duplicate argument %q", call.Func.Name, kw.Name.Name),
+				kw.Name.Span)
+		}
+		matched[idx] = kw.Value
+	}
+	for idx, param := range sig.Params {
+		if param.Required && matched[idx] == nil {
+			return nil, s.fail(RuleArityMismatch,
+				fmt.Sprintf("arity mismatch %q: expects %s, got %d", call.Func.Name, sig.expectation(), len(call.Args)+len(call.Kwargs)),
+				call.Span)
+		}
+	}
+	return matched, nil
+}
+
+// checkHostArgTypes refuses a statically known argument of the wrong
+// Sig type over a parameter-aligned match (T18, S5): the known-type
+// table is checkArgTypes' (literals, for-bound idents, calls as nil
+// except len as int), applied to both positional and keyword
+// arguments. One unknown skips the whole call, never a false
+// positive; defaulted slots (nil) skip.
+func (s *scope) checkHostArgTypes(call *parser.CallExpr, sig Sig, matched []parser.Expr) error {
+	known := make([]ValType, len(sig.Params))
+	seen := make([]bool, len(sig.Params))
+	for idx, arg := range matched {
+		if arg == nil {
+			continue
+		}
+		typ, ok := s.staticType(arg)
+		if !ok {
+			return nil
+		}
+		known[idx], seen[idx] = typ, true
+	}
+	for idx, param := range sig.Params {
+		if !seen[idx] {
+			continue
+		}
+		if param.Type == ValAny || known[idx] == param.Type {
+			continue
+		}
+		return s.fail(RuleTypeError,
+			fmt.Sprintf("type error for %q: param %q wants %s, got %s",
+				call.Func.Name, param.Name, param.Type, known[idx]),
+			matched[idx].NodeSpan())
 	}
 	return nil
 }

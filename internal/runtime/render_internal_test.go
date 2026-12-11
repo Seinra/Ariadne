@@ -14,6 +14,12 @@ type fakeValue struct{}
 
 func (fakeValue) valueNode() {}
 
+func (fakeValue) HostValue() {}
+
+// HostValue keeps fakeValue a valid seam value: the totality pin
+// needs it to satisfy Value while staying unrenderable (the switch
+// in renderValue matches concrete kinds, never the interface).
+
 // TestRenderValueCoversAllKinds guards the render contract the
 // examples and the trace depend on: every buildable kind renders,
 // and anything else is a typed error (never "unknown" text).
