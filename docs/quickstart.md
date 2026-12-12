@@ -28,7 +28,8 @@ res, tr, err := runtime.Run(ctx, src, prog, host, limit)
 ```
 
 `res.Output` carries the emission, `res.Truncated` tells you whether
-the 16 KiB Tijera cap cut it, and `tr.Outcome` is `"ok"` or the rule
+the cap cut it (see [SYNTAX](../SYNTAX.md#tijera) for the 16 KiB cap
+and the marker rule), and `tr.Outcome` is `"ok"` or the rule
 that stopped the run. A non-nil `err` is always a typed refusal
 naming its rule — never a crash, never partial output.
 
@@ -46,8 +47,8 @@ Pin: `ExampleRun_helloWorld` in
 ## 2. Compose builtins
 
 You count a list with `len` and emit the count with `print`. The
-emission joins prints with the rendered final value (`nil` here),
-with no separators.
+emission joins prints with the rendered final value
+([emission rule](../SYNTAX.md#tijera)).
 
 - Source: `{ print(len([10, 20])) }`
 - You expect: output `2nil`, `Truncated == false`, outcome `ok`.
@@ -134,8 +135,11 @@ stopping outcome with the steps consumed so far.
 budget: steps exhausted (rule: steps-exceeded, limit: 3 steps) at line 1 column 5 (offset 4) (rule: steps-exceeded)
 ```
 
-Pin: `ExampleRun_budgetFailClosed`. Precedence is
-`cancel > mem > steps > out`.
+Quota precedence and the emission cap live in
+[SYNTAX](../SYNTAX.md#budget) — this step pins the fail-closed
+shape, not the table.
+
+Pin: `ExampleRun_budgetFailClosed`.
 
 ## 7. Cite the trace
 

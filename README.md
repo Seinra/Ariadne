@@ -2,8 +2,8 @@
 
 Go-dialect DSL (Go 1.27.3, zero-CGO) for composing and
 filtering tool calls — your binary stays single, no runtime beside it. You write small scripts that decide *what* to
-call and *what* to keep; Ariadne replaces Starlark-Go in the Astrin
-weave sandbox.
+call and *what* to keep; Ariadne embeds in your Go binary,
+no sidecar runtime, no external evaluator.
 
 If it compiles, it runs: every script clears a total pre-flight
 before a single node evaluates, draws from one
