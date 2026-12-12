@@ -28,13 +28,12 @@ counting re-smoke.
 3. GitHub release with notes derived from `CHANGELOG.md` (library, no
    binary — `CGO_ENABLED=0 go build ./...` green is the artifact gate);
    read the notes back before announcing.
-4. Announce URL+sha to Conduit for pinning (Conduit pins URL+sha,
-   never semver ranges — but the number still has to tell the truth).
 
-## Standing record (2026-12-11)
+## Standing record (2026-12-12)
 
 The `0.1` line scope = MVP 1 memoria + 3 prevuelo + 6 budget + 7 trace +
 superficie completa (T17) + S5-exec dispatch (T18) + E2E parity (T19) +
 JSON bridge exact-or-refuse (T20) + docs públicas (T21) + report leg
-ghAuth (T22). Pending release = **v0.1.0** on `ff53f6c`.
+(T22) + public facade re-export only, no semantic change (v0.1.1).
 Stamp authority: `internal/ary/ary.go` `LangVersion = "0.1.0"`.
+The release SHA is recorded here when the tag lands.

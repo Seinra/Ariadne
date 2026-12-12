@@ -147,9 +147,25 @@ You get the stranger-tested public surface: README + quickstart +
 architecture + CHANGELOG with SYNTAX de-jargonized and 4 runnable
 Examples green in CI. Docs carry no verbatim chat strings.
 
-## T22 — Report leg ghAuth (`2f9a654`)
+## T22 — Report leg (`2f9a654`)
 
-You get CI reporting to the PR: `conduit-ci/ci-report.yaml` courier
-requires `gh` as first token, resolves the PR by branch via `git -C`,
-and fails closed without an open PR. Dogfood `auth=ok` with keyring;
+You get CI reporting to the PR: the report leg resolves the open
+PR for the current branch and posts the verdict — steps, budget
+consumption, trace IDs — failing closed with a typed refusal when
+no PR is open. Auth state reports ok with no secrets on disk;
 SYNTAX normalized to LF.
+
+## v0.1.1 — Public facade + doc fixes (unreleased)
+
+You get the top-level `ariadne` package: the smallest public facade
+an external module can import — `Parse`, `Run`, `Host`, `Provider`,
+`Sig`, `Param` (+ `ParserParam`, `FuncParam`), `Value` with the
+concrete types, the five typed errors (`LexerError`, `ParserError`,
+`CheckerError`, `RuntimeError`, `BudgetError`), `ValueFromJSON`,
+`Budget` + `Tracker`, `WeaveSigs`, and `LangVersion`. Re-export
+only: every wrapper returns internal errors intact, so `errors.As`
+keeps matching, and no evaluation semantics changes. `LangVersion`
+stays `"0.1.0"`. Docs: T22 rewritten to behavior, the release
+record no longer names SHAs or internal announce steps, the README
+landing drops pilot jargon, and quickstart duplicates defer to
+SYNTAX.
