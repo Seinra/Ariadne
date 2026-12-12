@@ -140,3 +140,16 @@ converts exact integrals in int64 range and refuses fractional,
 out-of-range, malformed, oversize, and trailing-data payloads with
 `type-error`. Float literals stay rejected in the language; only host
 JSON crosses here.
+
+## T21 — Public docs (`c925932`)
+
+You get the stranger-tested public surface: README + quickstart +
+architecture + CHANGELOG with SYNTAX de-jargonized and 4 runnable
+Examples green in CI. Docs carry no verbatim chat strings.
+
+## T22 — Report leg ghAuth (`2f9a654`)
+
+You get CI reporting to the PR: `conduit-ci/ci-report.yaml` courier
+requires `gh` as first token, resolves the PR by branch via `git -C`,
+and fails closed without an open PR. Dogfood `auth=ok` with keyring;
+SYNTAX normalized to LF.
